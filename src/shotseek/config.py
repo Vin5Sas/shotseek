@@ -1,0 +1,59 @@
+"""Paths and device selection.
+
+Every path can be overridden with an environment variable, so the same code
+runs on the Mac, on Colab and later inside a ComfyUI node.
+
+  SHOTSEEK_ROOT    project root          (default: repo root)
+  SHOTSEEK_DATA    working data folder   (default: <root>/data)
+  SHOTSEEK_RAW     source clips          (default: <data>/raw)
+  SHOTSEEK_DEVICE  force a device        (mps | cuda | cpu)
+  HF_HOME          model cache           (default if unset: <data>/models)
+"""
+
+import os
+from pathlib import Path
+
+# src/shotseek/config.py -> parents[2] is the repo root (editable install).
+_DEFAULT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env_path(var: str, default: Path) -> Path:
+    value = os.environ.get(var, "").strip()
+    return Path(value).expanduser().resolve() if value else default
+
+
+ROOT = _env_path("SHOTSEEK_ROOT", _DEFAULT_ROOT)
+DATA_DIR = _env_path("SHOTSEEK_DATA", ROOT / "data")
+RAW_DIR = _env_path("SHOTSEEK_RAW", DATA_DIR / "raw")
+CACHE_DIR = DATA_DIR / "cache"  # keyframes, thumbnails (M2)
+INDEX_DIR = DATA_DIR / "index"  # FAISS + SQLite (M3)
+MANIFEST = DATA_DIR / "demo_manifest.csv"
+
+# Must be set before any Hugging Face library is imported. A shared HF_HOME
+# from the shell (e.g. ~/.zshenv) always wins; this is only the fallback.
+os.environ.setdefault("HF_HOME", str(DATA_DIR / "models"))
+HF_HOME = Path(os.environ["HF_HOME"])
+
+VALID_DEVICES = ("mps", "cuda", "cpu")
+
+
+def ensure_dirs() -> None:
+    """Create the working folders if they do not exist."""
+    for path in (DATA_DIR, RAW_DIR, CACHE_DIR, INDEX_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def pick_device() -> str:
+    """Return the best available torch device: mps > cuda > cpu."""
+    forced = os.environ.get("SHOTSEEK_DEVICE", "").strip().lower()
+    if forced in VALID_DEVICES:
+        return forced
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
