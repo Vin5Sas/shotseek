@@ -1,0 +1,56 @@
+# Labeling guide
+
+How clips in `data/demo_manifest.csv` are described and labelled. These labels are
+the ground truth for evaluation (M6) and the filters stored in the index (M3/M4),
+so they must be consistent.
+
+## Columns
+
+| Column | Content |
+|---|---|
+| `filename` | `<source>_<id>.mp4`, id taken from the source page URL |
+| `source` | `pexels` |
+| `source_url` | page URL of the clip |
+| `author` | exactly as shown on the source page |
+| `license` | `Pexels License` |
+| `description` | 1-3 sentences, under ~50 words, most important first |
+| `time` | one value, see below |
+| `location` | one value |
+| `shot_size` | one value |
+| `camera` | one value |
+| `speed` | one value |
+| `subjects` | 2-6 values, `;`-separated |
+| `label_source` | `manual` or `vlm_reviewed` |
+
+## Fixed categories (exactly one value each)
+
+| Column | Values |
+|---|---|
+| `time` | `day`, `twilight` (dawn or dusk, low sun or blue hour), `night` |
+| `location` | `int`, `ext` |
+| `shot_size` | `ecu` (extreme close-up / macro), `cu`, `ms`, `ws`, `ews` (extreme wide / aerial) |
+| `camera` | `static`, `handheld`, `pan`, `tilt`, `zoom`, `dolly`, `tracking`, `drone` |
+| `speed` | `rt` (real time), `slowmo`, `timelapse` |
+
+Camera rules:
+
+- Pick the dominant move.
+- `zoom` = focal length changes, no parallax. `dolly` = camera moves toward or away,
+  foreground and background shift relative to each other (parallax).
+- Direction (in / out / left / right) goes in the description.
+
+## Subjects
+
+- Lowercase, singular, concrete and visible in the frames: `dog`, `fire`, `building`.
+- Specific plus general where useful: `sheep;animal`, `motorbike;vehicle`.
+- No moods, abstractions, colours or seasons (`nature`, `season`, `blue`, `technology`).
+
+## Descriptions
+
+- Describe what a frame shows: subjects, actions, colours, lighting, framing, background.
+- No mood or marketing words (`serene`, `stunning`), no information only the source page knows.
+- Keep under ~50 words: CLIP's text encoder reads about 77 tokens and silently truncates the rest.
+
+## Computed later by script (do not fill by hand)
+
+Resolution, fps, duration, orientation, number of shots, colour vs monochrome, sharpness.
