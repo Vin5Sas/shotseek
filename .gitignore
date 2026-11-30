@@ -20,3 +20,4 @@ wheels/
 # Data: everything is local except the demo manifest
 data/*
 !data/demo_manifest.csv
+notebooks/output/
