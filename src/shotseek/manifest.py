@@ -1,69 +1,146 @@
-"""Load and validate the clip manifest (data/demo_manifest.csv).
+"""Schema-driven validation of a clip manifest (CSV).
 
-The manifest is the ground truth for evaluation and the source of the tag
-filters, so every rule in docs/labeling_guide.md is checked here.
-validate() never stops at the first problem: it returns every error it
-finds, each pointing at a row and column, so a whole file can be fixed in
-one pass.
+The engine knows nothing about any particular dataset. A schema file (TOML)
+declares the columns, what each may contain, and optional cross-column rules;
+the demo dataset's schema is data/demo_manifest.schema.toml. Another studio
+can describe its own taxonomy in its own schema and reuse this code unchanged.
+
+Column kinds:
+  text    free text; options: pattern, hint, max_words
+  choice  exactly one value from `values`
+  tags    several values joined by `separator`; options: values (fixed
+          vocabulary, optional), pattern, max_items
+  url     must start with http:// or https://
+Every column also accepts `required` (default true).
+
+validate() never stops at the first problem: it returns every error found,
+each pointing at a line and column, so a whole file can be fixed in one pass.
 """
 
 import csv
 import re
-from dataclasses import dataclass
+import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 
-COLUMNS = (
-    "filename",
-    "source",
-    "source_url",
-    "author",
-    "license",
-    "description",
-    "time",
-    "location",
-    "shot_size",
-    "camera",
-    "speed",
-    "subjects",
-    "label_source",
-)
+from shotseek.media import find_videos, media_key
 
-# Fixed categories: exactly one value from each set.
-VOCAB = {
-    "time": frozenset({"day", "twilight", "night"}),
-    "location": frozenset({"int", "ext"}),
-    "shot_size": frozenset({"ecu", "cu", "ms", "ws", "ews"}),
-    "camera": frozenset(
-        {"static", "handheld", "pan", "tilt", "zoom", "dolly", "tracking", "drone"}
-    ),
-    "speed": frozenset({"rt", "slowmo", "timelapse"}),
-    "label_source": frozenset({"manual", "vlm_reviewed"}),
-}
+KINDS = ("text", "choice", "tags", "url")
+SMART_QUOTES = "\u2018\u2019\u201c\u201d"
 
-FILENAME_RE = re.compile(r"^(?P<source>[a-z]+)_(?P<id>\d+)\.mp4$")
-URL_ID_RE = re.compile(r"(\d+)/?$")  # the number at the very end of the URL
-SUBJECT_RE = re.compile(r"^[a-z][a-z0-9-]*$")  # lowercase word, may contain - or digits
-MAX_SUBJECTS = 8
-MAX_DESCRIPTION_WORDS = 60
+
+class SchemaError(ValueError):
+    """The schema file itself is invalid."""
 
 
 @dataclass(frozen=True)
-class Clip:
-    """One manifest row, with subjects split into a tuple."""
+class ColumnSpec:
+    name: str
+    kind: str = "text"
+    required: bool = True
+    values: frozenset[str] | None = None
+    pattern: re.Pattern[str] | None = None
+    hint: str = ""
+    max_words: int | None = None
+    max_items: int | None = None
+    separator: str = ";"
 
-    filename: str
-    source: str
-    source_url: str
-    author: str
-    license: str
-    description: str
-    time: str
-    location: str
-    shot_size: str
-    camera: str
-    speed: str
-    subjects: tuple[str, ...]
-    label_source: str
+
+@dataclass(frozen=True)
+class CrossCheck:
+    """Extract a value from two columns with regexes; the two must be equal."""
+
+    name: str
+    left: str
+    left_pattern: re.Pattern[str]
+    right: str
+    right_pattern: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class Schema:
+    key: str
+    columns: dict[str, ColumnSpec]
+    cross_checks: tuple[CrossCheck, ...] = field(default_factory=tuple)
+    forbid_smart_quotes: bool = True
+
+
+def _compile(pattern: str, where: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise SchemaError(f"{where}: invalid regex {pattern!r}: {exc}") from exc
+
+
+def parse_schema(data: dict) -> Schema:
+    """Build a Schema from already-parsed TOML data, checking it as we go."""
+    manifest_cfg = data.get("manifest", {})
+    cols_cfg = data.get("columns", {})
+    if not cols_cfg:
+        raise SchemaError("schema defines no [columns.*] sections")
+
+    columns: dict[str, ColumnSpec] = {}
+    for name, cfg in cols_cfg.items():
+        kind = cfg.get("kind", "text")
+        if kind not in KINDS:
+            raise SchemaError(
+                f"column {name}: unknown kind {kind!r} (use one of {', '.join(KINDS)})"
+            )
+        values = cfg.get("values")
+        if kind == "choice" and not values:
+            raise SchemaError(f"column {name}: kind 'choice' needs a 'values' list")
+        pattern = cfg.get("pattern")
+        columns[name] = ColumnSpec(
+            name=name,
+            kind=kind,
+            required=bool(cfg.get("required", True)),
+            values=frozenset(values) if values else None,
+            pattern=_compile(pattern, f"column {name}") if pattern else None,
+            hint=cfg.get("hint", ""),
+            max_words=cfg.get("max_words"),
+            max_items=cfg.get("max_items"),
+            separator=cfg.get("separator", ";"),
+        )
+
+    key = manifest_cfg.get("key", "")
+    if key not in columns:
+        raise SchemaError(f"[manifest] key {key!r} must name one of the columns")
+
+    checks = []
+    for i, cfg in enumerate(data.get("cross_checks", []), start=1):
+        try:
+            left, right = cfg["left"], cfg["right"]
+            checks.append(
+                CrossCheck(
+                    name=cfg.get("name", f"cross-check {i}"),
+                    left=left,
+                    left_pattern=_compile(cfg["left_pattern"], f"cross_checks {i}"),
+                    right=right,
+                    right_pattern=_compile(cfg["right_pattern"], f"cross_checks {i}"),
+                )
+            )
+        except KeyError as exc:
+            raise SchemaError(f"cross_checks {i}: missing {exc}") from exc
+        for col in (left, right):
+            if col not in columns:
+                raise SchemaError(f"cross_checks {i}: unknown column {col!r}")
+
+    return Schema(
+        key=key,
+        columns=columns,
+        cross_checks=tuple(checks),
+        forbid_smart_quotes=bool(manifest_cfg.get("forbid_smart_quotes", True)),
+    )
+
+
+def load_schema(path: Path) -> Schema:
+    """Read and check a TOML schema file."""
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise SchemaError(f"{path.name}: not valid TOML: {exc}") from exc
+    return parse_schema(data)
 
 
 def read_rows(path: Path) -> list[dict[str, str]]:
@@ -72,93 +149,121 @@ def read_rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
-def validate(rows: list[dict[str, str]]) -> list[str]:
+def _check_value(spec: ColumnSpec, value: str, where: str) -> list[str]:
+    errors = []
+    col = spec.name
+    if spec.kind == "choice":
+        if value not in spec.values:
+            allowed = ", ".join(sorted(spec.values))
+            errors.append(
+                f"{where}: {col} '{value}' not allowed (use one of: {allowed})"
+            )
+    elif spec.kind == "tags":
+        items = value.split(spec.separator)
+        if spec.values is not None:
+            bad = [t for t in items if t not in spec.values]
+            if bad:
+                errors.append(
+                    f"{where}: {col} has values outside the vocabulary: {', '.join(bad)}"
+                )
+        if spec.pattern is not None and any(not spec.pattern.match(t) for t in items):
+            hint = f" ({spec.hint})" if spec.hint else ""
+            errors.append(
+                f"{where}: {col} items do not match the expected format{hint}"
+            )
+        if len(set(items)) != len(items):
+            errors.append(f"{where}: {col} contain duplicates")
+        if spec.max_items is not None and len(items) > spec.max_items:
+            errors.append(f"{where}: {col} has more than {spec.max_items} items")
+    elif spec.kind == "url" and not value.startswith(("https://", "http://")):
+        errors.append(f"{where}: {col} must start with https:// or http://")
+
+    if (
+        spec.kind in ("text", "url")
+        and spec.pattern is not None
+        and not spec.pattern.match(value)
+    ):
+        hint = f" ({spec.hint})" if spec.hint else ""
+        errors.append(
+            f"{where}: {col} '{value}' does not match the expected format{hint}"
+        )
+    if spec.max_words is not None and len(value.split()) > spec.max_words:
+        errors.append(f"{where}: {col} longer than {spec.max_words} words")
+    return errors
+
+
+def validate(rows: list[dict[str, str]], schema: Schema) -> list[str]:
     """Return a list of human-readable problems. An empty list means valid."""
-    errors: list[str] = []
     if not rows:
         return ["manifest has no rows"]
-
-    missing = [col for col in COLUMNS if col not in rows[0]]
+    missing = [col for col in schema.columns if col not in rows[0]]
     if missing:
         return [f"missing columns: {', '.join(missing)}"]
 
+    errors: list[str] = []
     seen: dict[str, int] = {}
     for line, row in enumerate(rows, start=2):  # line 1 is the header
-        where = f"line {line} ({row.get('filename', '?')})"
+        key_value = (row.get(schema.key) or "").strip()
+        where = f"line {line} ({key_value or '?'})"
 
-        for col in COLUMNS:
-            value = row[col] or ""
-            if value != value.strip():
-                errors.append(f"{where}: {col} has leading or trailing spaces")
-            if not value.strip():
-                errors.append(f"{where}: {col} is empty")
-            if any(ch in value for ch in "\u2018\u2019\u201c\u201d"):
-                errors.append(f"{where}: {col} contains curly quotes")
+        for spec in schema.columns.values():
+            raw = row[spec.name] or ""
+            value = raw.strip()
+            if raw != value:
+                errors.append(f"{where}: {spec.name} has leading or trailing spaces")
+            if schema.forbid_smart_quotes and any(ch in raw for ch in SMART_QUOTES):
+                errors.append(f"{where}: {spec.name} contains curly quotes")
+            if not value:
+                if spec.required:
+                    errors.append(f"{where}: {spec.name} is empty")
+                continue
+            errors += _check_value(spec, value, where)
 
-        name = row["filename"].strip()
-        m = FILENAME_RE.match(name)
-        if not m:
-            errors.append(f"{where}: filename must look like <source>_<id>.mp4")
-        else:
-            if m["source"] != row["source"].strip():
-                errors.append(f"{where}: filename prefix does not match source")
-            url_id = URL_ID_RE.search(row["source_url"].strip())
-            if not url_id or url_id.group(1) != m["id"]:
-                errors.append(
-                    f"{where}: filename id does not match the id in source_url"
-                )
+        if key_value:
+            if key_value in seen:
+                errors.append(f"{where}: duplicate of line {seen[key_value]}")
+            seen.setdefault(key_value, line)
 
-        if name in seen:
-            errors.append(f"{where}: duplicate of line {seen[name]}")
-        seen[name] = line
-
-        if not row["source_url"].strip().startswith("https://"):
-            errors.append(f"{where}: source_url must start with https://")
-
-        for col, allowed in VOCAB.items():
-            value = row[col].strip()
-            if value and value not in allowed:
-                errors.append(
-                    f"{where}: {col} '{value}' not allowed (use one of: {', '.join(sorted(allowed))})"
-                )
-
-        subjects = [s for s in row["subjects"].split(";")]
-        if any(not SUBJECT_RE.match(s) for s in subjects):
-            errors.append(f"{where}: subjects must be lowercase words separated by ';'")
-        if len(set(subjects)) != len(subjects):
-            errors.append(f"{where}: subjects contain duplicates")
-        if len(subjects) > MAX_SUBJECTS:
-            errors.append(f"{where}: more than {MAX_SUBJECTS} subjects")
-
-        if len(row["description"].split()) > MAX_DESCRIPTION_WORDS:
-            errors.append(
-                f"{where}: description longer than {MAX_DESCRIPTION_WORDS} words"
-            )
+        for check in schema.cross_checks:
+            a = check.left_pattern.search((row[check.left] or "").strip())
+            b = check.right_pattern.search((row[check.right] or "").strip())
+            if not a or not b or a.group(1) != b.group(1):
+                errors.append(f"{where}: {check.name}")
 
     return errors
 
 
 def missing_files(
-    rows: list[dict[str, str]], raw_dir: Path
+    rows: list[dict[str, str]], schema: Schema, media_root: Path
 ) -> tuple[list[str], list[str]]:
-    """Compare manifest filenames with the .mp4 files on disk.
+    """Compare the manifest's key column with the videos under media_root.
 
+    Keys are paths relative to media_root, so clips in subfolders work too.
     Returns (in manifest but no file, file on disk but not in manifest).
     """
-    listed = {row["filename"].strip() for row in rows}
-    on_disk = {p.name for p in raw_dir.glob("*.mp4")}
+    listed = {(row.get(schema.key) or "").strip() for row in rows}
+    on_disk = {media_key(p, media_root) for p in find_videos(media_root)}
     return sorted(listed - on_disk), sorted(on_disk - listed)
 
 
-def load(path: Path) -> list[Clip]:
-    """Read and validate the manifest. Raises ValueError listing every problem."""
+def load(path: Path, schema: Schema) -> list[dict[str, str | tuple[str, ...]]]:
+    """Read and validate a manifest. Tag columns become tuples.
+
+    Raises ValueError listing every problem.
+    """
     rows = read_rows(path)
-    errors = validate(rows)
+    errors = validate(rows, schema)
     if errors:
         raise ValueError("invalid manifest:\n  " + "\n  ".join(errors))
-    clips = []
+    records = []
     for row in rows:
-        values = {col: row[col].strip() for col in COLUMNS}
-        values["subjects"] = tuple(values["subjects"].split(";"))
-        clips.append(Clip(**values))
-    return clips
+        record: dict[str, str | tuple[str, ...]] = {}
+        for name, value in row.items():
+            value = (value or "").strip()
+            spec = schema.columns.get(name)
+            if spec is not None and spec.kind == "tags":
+                record[name] = tuple(value.split(spec.separator)) if value else ()
+            else:
+                record[name] = value
+        records.append(record)
+    return records

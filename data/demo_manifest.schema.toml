@@ -1,0 +1,78 @@
+# Manifest schema for the shotseek demo dataset (data/demo_manifest.csv).
+# The validator engine (src/shotseek/manifest.py) is generic: describe your own
+# columns and vocabulary in a file like this one and point SHOTSEEK_SCHEMA at it.
+# Human-readable labelling rules: docs/labeling_guide.md
+
+[manifest]
+key = "filename"            # unique per row; path of the clip relative to the clips folder
+forbid_smart_quotes = true  # reject curly quotes pasted from word processors
+
+[columns.filename]
+kind = "text"
+pattern = '^[a-z]+_\d+\.mp4$'
+hint = "<source>_<id>.mp4, id from the source page URL"
+
+[columns.source]
+kind = "text"
+pattern = '^[a-z]+$'
+hint = "lowercase, e.g. pexels"
+
+[columns.source_url]
+kind = "url"
+
+[columns.author]
+kind = "text"
+
+[columns.license]
+kind = "text"
+
+[columns.description]
+kind = "text"
+max_words = 60  # CLIP's text encoder reads about 77 tokens
+
+[columns.time]
+kind = "choice"
+values = ["day", "twilight", "night"]
+
+[columns.location]
+kind = "choice"
+values = ["int", "ext"]
+
+[columns.shot_size]
+kind = "choice"
+values = ["ecu", "cu", "ms", "ws", "ews"]
+
+[columns.camera]
+kind = "choice"
+values = ["static", "handheld", "pan", "tilt", "zoom", "dolly", "tracking", "drone"]
+
+[columns.speed]
+kind = "choice"
+values = ["rt", "slowmo", "timelapse"]
+
+[columns.subjects]
+kind = "tags"
+separator = ";"
+pattern = '^[a-z][a-z0-9-]*$'
+hint = "lowercase singular words"
+max_items = 8
+
+[columns.label_source]
+kind = "choice"
+values = ["manual", "vlm_reviewed"]
+
+# Optional rules comparing two columns: a regex extracts one value from each
+# (the first group in parentheses); the two must be equal.
+[[cross_checks]]
+name = "filename id does not match the id in source_url"
+left = "filename"
+left_pattern = '_(\d+)\.'
+right = "source_url"
+right_pattern = '(\d+)/?$'
+
+[[cross_checks]]
+name = "filename prefix does not match source"
+left = "filename"
+left_pattern = '^([a-z]+)_'
+right = "source"
+right_pattern = '^(.+)$'

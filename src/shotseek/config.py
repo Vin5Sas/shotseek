@@ -3,11 +3,14 @@
 Every path can be overridden with an environment variable, so the same code
 runs on the Mac, on Colab and later inside a ComfyUI node.
 
-  SHOTSEEK_ROOT    project root          (default: repo root)
-  SHOTSEEK_DATA    working data folder   (default: <root>/data)
-  SHOTSEEK_RAW     source clips          (default: <data>/raw)
-  SHOTSEEK_DEVICE  force a device        (mps | cuda | cpu)
-  HF_HOME          model cache           (default if unset: <data>/models)
+  SHOTSEEK_ROOT      project root        (default: repo root)
+  SHOTSEEK_DATA      working data folder (default: <root>/data)
+  SHOTSEEK_RAW       source clips        (default: <data>/raw)
+  SHOTSEEK_MANIFEST  clip manifest CSV   (default: <data>/demo_manifest.csv)
+  SHOTSEEK_SCHEMA    manifest schema     (default: <manifest>.schema.toml)
+  SHOTSEEK_VIDEO_EXTS  comma-separated video extensions (default: see below)
+  SHOTSEEK_DEVICE    force a device      (mps | cuda | cpu)
+  HF_HOME            model cache         (default if unset: <data>/models)
 """
 
 import os
@@ -27,7 +30,15 @@ DATA_DIR = _env_path("SHOTSEEK_DATA", ROOT / "data")
 RAW_DIR = _env_path("SHOTSEEK_RAW", DATA_DIR / "raw")
 CACHE_DIR = DATA_DIR / "cache"  # keyframes, thumbnails (M2)
 INDEX_DIR = DATA_DIR / "index"  # FAISS + SQLite (M3)
-MANIFEST = DATA_DIR / "demo_manifest.csv"
+MANIFEST = _env_path("SHOTSEEK_MANIFEST", DATA_DIR / "demo_manifest.csv")
+MANIFEST_SCHEMA = _env_path("SHOTSEEK_SCHEMA", MANIFEST.with_suffix(".schema.toml"))
+
+_DEFAULT_EXTS = ".mp4,.mov,.m4v,.mkv,.mxf,.avi,.webm"
+VIDEO_EXTENSIONS = tuple(
+    ext.strip().lower() if ext.strip().startswith(".") else "." + ext.strip().lower()
+    for ext in os.environ.get("SHOTSEEK_VIDEO_EXTS", _DEFAULT_EXTS).split(",")
+    if ext.strip()
+)
 
 # Must be set before any Hugging Face library is imported. A shared HF_HOME
 # from the shell (e.g. ~/.zshenv) always wins; this is only the fallback.

@@ -22,3 +22,4 @@ data/*
 !data/demo_manifest.csv
 notebooks/output/
 notebooks/scratch*
+!data/demo_manifest.schema.toml

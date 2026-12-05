@@ -54,3 +54,11 @@ Camera rules:
 ## Computed later by script (do not fill by hand)
 
 Resolution, fps, duration, orientation, number of shots, colour vs monochrome, sharpness.
+
+## Machine-readable version
+
+These rules are enforced by `uv run shotseek validate`, which reads them from
+`data/demo_manifest.schema.toml`. The validator itself is generic: another
+dataset can use its own columns and vocabulary by writing its own schema file
+and pointing `SHOTSEEK_SCHEMA` (or `--schema`) at it. When a rule here changes,
+change the schema in the same commit.

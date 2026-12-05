@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 from importlib import metadata
+from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -124,36 +126,54 @@ def doctor() -> None:
 
 
 @app.command()
-def validate() -> None:
-    """Check the manifest against the labelling rules and the clips on disk."""
-    path = config.MANIFEST
+def validate(
+    manifest_path: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="Manifest CSV (default: SHOTSEEK_MANIFEST)."),
+    ] = None,
+    schema_path: Annotated[
+        Path | None,
+        typer.Option("--schema", help="Schema TOML (default: SHOTSEEK_SCHEMA)."),
+    ] = None,
+    media_dir: Annotated[
+        Path | None,
+        typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
+    ] = None,
+) -> None:
+    """Check a manifest against its schema and the clips on disk."""
+    manifest_path = manifest_path or config.MANIFEST
+    schema_path = schema_path or config.MANIFEST_SCHEMA
+    media_dir = media_dir or config.RAW_DIR
     try:
-        rows = manifest.read_rows(path)
-    except OSError as exc:
-        log.error("cannot read manifest %s: %s", path, exc)
+        schema = manifest.load_schema(schema_path)
+        rows = manifest.read_rows(manifest_path)
+    except (OSError, manifest.SchemaError) as exc:
+        log.error("%s", exc)
         raise typer.Exit(code=1) from exc
 
-    problems = manifest.validate(rows)
-    if config.RAW_DIR.is_dir():
-        no_file, not_listed = manifest.missing_files(rows, config.RAW_DIR)
+    problems = manifest.validate(rows, schema)
+    if media_dir.is_dir():
+        no_file, not_listed = manifest.missing_files(rows, schema, media_dir)
         problems += [
-            f"{name}: listed in manifest but not in {config.RAW_DIR}"
+            f"{name}: listed in manifest but not found in {media_dir}"
             for name in no_file
         ]
         problems += [
-            f"{name}: in {config.RAW_DIR} but not in manifest" for name in not_listed
+            f"{name}: video in {media_dir} but not in manifest" for name in not_listed
         ]
     else:
-        log.warning(
-            "raw clips folder not found, skipping file check: %s", config.RAW_DIR
-        )
+        log.warning("clips folder not found, skipping file check: %s", media_dir)
 
     for problem in problems:
         typer.echo(f"  !! {problem}")
     if problems:
-        log.error("%d problem(s) in %s", len(problems), path.name)
+        log.error("%d problem(s) in %s", len(problems), manifest_path.name)
         raise typer.Exit(code=1)
-    log.info("manifest OK: %d clips, all files present", len(rows))
+    log.info(
+        "manifest OK: %d rows, schema %s, all files present",
+        len(rows),
+        schema_path.name,
+    )
 
 
 if __name__ == "__main__":
