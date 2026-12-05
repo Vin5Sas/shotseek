@@ -8,7 +8,7 @@ from importlib import metadata
 
 import typer
 
-from shotseek import __version__, config
+from shotseek import __version__, config, manifest
 from shotseek.log import get_logger, setup_logging
 
 app = typer.Typer(add_completion=False, help="Semantic search over video footage.")
@@ -121,6 +121,39 @@ def doctor() -> None:
         log.error("%d problem(s) found", problems)
         raise typer.Exit(code=1)
     log.info("all checks passed")
+
+
+@app.command()
+def validate() -> None:
+    """Check the manifest against the labelling rules and the clips on disk."""
+    path = config.MANIFEST
+    try:
+        rows = manifest.read_rows(path)
+    except OSError as exc:
+        log.error("cannot read manifest %s: %s", path, exc)
+        raise typer.Exit(code=1) from exc
+
+    problems = manifest.validate(rows)
+    if config.RAW_DIR.is_dir():
+        no_file, not_listed = manifest.missing_files(rows, config.RAW_DIR)
+        problems += [
+            f"{name}: listed in manifest but not in {config.RAW_DIR}"
+            for name in no_file
+        ]
+        problems += [
+            f"{name}: in {config.RAW_DIR} but not in manifest" for name in not_listed
+        ]
+    else:
+        log.warning(
+            "raw clips folder not found, skipping file check: %s", config.RAW_DIR
+        )
+
+    for problem in problems:
+        typer.echo(f"  !! {problem}")
+    if problems:
+        log.error("%d problem(s) in %s", len(problems), path.name)
+        raise typer.Exit(code=1)
+    log.info("manifest OK: %d clips, all files present", len(rows))
 
 
 if __name__ == "__main__":
