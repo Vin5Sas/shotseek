@@ -1,16 +1,18 @@
 """shotseek command-line interface (Typer)."""
 
+import csv
 import platform
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from shotseek import __version__, config, manifest
+from shotseek import __version__, config, manifest, probe
 from shotseek.log import get_logger, setup_logging
 
 app = typer.Typer(add_completion=False, help="Semantic search over video footage.")
@@ -174,6 +176,69 @@ def validate(
         len(rows),
         schema_path.name,
     )
+
+
+@app.command(name="probe")
+def probe_cmd(
+    media_dir: Annotated[
+        Path | None,
+        typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
+    ] = None,
+    csv_path: Annotated[
+        Path | None, typer.Option("--csv", help="Also save the table to this CSV file.")
+    ] = None,
+) -> None:
+    """Show resolution, frame rate, duration and orientation of every video."""
+    media_dir = media_dir or config.RAW_DIR
+    if not media_dir.is_dir():
+        log.error("clips folder not found: %s", media_dir)
+        raise typer.Exit(code=1)
+
+    results, errors = probe.probe_folder(media_dir)
+    if not results and not errors:
+        log.warning("no videos found in %s", media_dir)
+        return
+
+    width = max((len(r.key) for r in results), default=4)
+    typer.echo(
+        f"{'file':<{width}}  {'size':>9}  {'orient':<9} {'fps':>6}  {'dur s':>6}  {'frames':>6}  codec  notes"
+    )
+    for r in results:
+        notes = []
+        if r.frames_estimated:
+            notes.append("frames estimated")
+        if r.vfr:
+            notes.append(f"VFR (avg {r.avg_fps})")
+        if r.rotation:
+            notes.append(f"rotated {r.rotation}")
+        size = f"{r.width}x{r.height}"
+        typer.echo(
+            f"{r.key:<{width}}  {size:>9}  {r.orientation:<9} {r.fps:>6g}  {r.duration_s:>6.1f}"
+            f"  {r.frames:>6}  {r.codec:<5}  {', '.join(notes)}"
+        )
+    for err in errors:
+        typer.echo(f"  !! {err}")
+
+    total = sum(r.duration_s for r in results)
+    orient = Counter(r.orientation for r in results)
+    rates = Counter(f"{r.fps:g}" for r in results)
+    typer.echo(
+        f"\n{len(results)} videos, {total / 60:.1f} min total; "
+        + ", ".join(f"{n} {o}" for o, n in orient.most_common())
+        + "; fps: "
+        + ", ".join(f"{fps} x{n}" for fps, n in sorted(rates.items()))
+    )
+
+    if csv_path and results:
+        rows = [r.to_row() for r in results]
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        log.info("saved %s", csv_path)
+    if errors:
+        log.error("%d file(s) could not be read", len(errors))
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
