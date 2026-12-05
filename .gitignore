@@ -21,3 +21,4 @@ wheels/
 data/*
 !data/demo_manifest.csv
 notebooks/output/
+notebooks/scratch*
