@@ -18,6 +18,7 @@ each pointing at a line and column, so a whole file can be fixed in one pass.
 """
 
 import csv
+import json
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -267,3 +268,86 @@ def load(path: Path, schema: Schema) -> list[dict[str, str | tuple[str, ...]]]:
                 record[name] = value
         records.append(record)
     return records
+
+
+# ------------------------------------------------------------------ inference
+
+MAX_CHOICES = 12  # at most this many distinct values => suggest a choice list
+TAG_SEPARATORS = (";", "|")
+
+
+def _toml_str(value: str) -> str:
+    # A JSON string is also a valid TOML basic string.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_key(name: str) -> str:
+    """Bare key when TOML allows it (letters, digits, _ and -), quoted otherwise."""
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else _toml_str(name)
+
+
+def infer_schema(rows: list[dict[str, str]], source_name: str = "manifest") -> str:
+    """Draft a schema (TOML text) from existing rows, for a person to review.
+
+    Guesses per column: all values are URLs -> url; values joined by ';' or '|'
+    -> tags; few distinct values that repeat -> choice; otherwise text. Columns
+    with blank cells become optional. The key is the first column whose values
+    are all filled in and unique.
+    """
+    if not rows:
+        raise ValueError("cannot infer a schema from a manifest with no rows")
+    columns = list(rows[0])
+    n = len(rows)
+    lines = [
+        f"# Schema drafted by `shotseek init-schema` from {source_name} ({n} rows).",
+        "# Review every column: the kinds and value lists below are guesses.",
+        "# Format reference: src/shotseek/manifest.py",
+        "",
+    ]
+
+    key = next(
+        (
+            c
+            for c in columns
+            if all((r.get(c) or "").strip() for r in rows)
+            and len({(r.get(c) or "").strip() for r in rows}) == n
+        ),
+        None,
+    )
+    if key is None:
+        raise ValueError(
+            "no column has a unique, non-empty value in every row (needed as the key)"
+        )
+    lines += ["[manifest]", f"key = {_toml_str(key)}", "forbid_smart_quotes = true", ""]
+
+    for col in columns:
+        values = [(r.get(col) or "").strip() for r in rows]
+        filled = [v for v in values if v]
+        lines.append(f"[columns.{_toml_key(col)}]")
+        if not filled:
+            lines += ['kind = "text"', "required = false  # empty in every row", ""]
+            continue
+        sep = next((s for s in TAG_SEPARATORS if any(s in v for v in filled)), None)
+        distinct = sorted(set(filled))
+        if all(v.startswith(("http://", "https://")) for v in filled):
+            lines.append('kind = "url"')
+        elif sep and col != key:
+            items = sorted({t for v in filled for t in v.split(sep) if t})
+            lines += ['kind = "tags"', f"separator = {_toml_str(sep)}"]
+            lines.append(f"max_items = {max(len(v.split(sep)) for v in filled)}")
+            lines.append(
+                f"# {len(items)} distinct items seen; add `values = [...]` to fix a vocabulary"
+            )
+        elif (
+            col != key and len(distinct) <= MAX_CHOICES and len(filled) > len(distinct)
+        ):
+            lines += [
+                'kind = "choice"',
+                "values = [" + ", ".join(_toml_str(v) for v in distinct) + "]",
+            ]
+        else:
+            lines.append('kind = "text"')
+        if len(filled) < n:
+            lines.append(f"required = false  # blank in {n - len(filled)} of {n} rows")
+        lines.append("")
+    return "\n".join(lines)

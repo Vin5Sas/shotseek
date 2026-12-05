@@ -1,0 +1,40 @@
+# Synthetic shot-detection test sequences built from the demo clips.
+# Counterpart for real edited clips: shot_tests_real.csv
+# Build with: uv run shotseek make-shot-tests
+# Output: data/shot_tests/synth/<name>.mp4 + <name>.cuts.json (the answer key).
+# Real edited clips with cuts live separately in data/shot_tests/real/.
+# Spec format: see src/shotseek/synth.py. Clip paths are relative to data/raw.
+# Durations must be whole frames at the output fps (25 fps: multiples of 0.04 s);
+# fades need an even number of frames.
+
+[output]
+width = 1280
+height = 720
+fps = 25
+
+# Hard cuts only, including two "similar-looking" cuts (bonfire to bonfire,
+# snowy forest to snowy forest) and a busy 100 fps crowd shot.
+[[sequence]]
+name = "hard_cuts"
+segments = [
+  { clip = "pexels_6803584.mp4", start = 5.0, duration = 3.0 },   # office
+  { clip = "pexels_7297316.mp4", start = 2.0, duration = 2.4 },   # dog close-up
+  { clip = "pexels_10896250.mp4", start = 1.0, duration = 2.4 },  # bonfire (portrait)
+  { clip = "pexels_32271707.mp4", start = 3.0, duration = 2.4 },  # bonfire (similar-looking cut)
+  { clip = "pexels_31485217.mp4", start = 4.0, duration = 3.0 },  # crowded market, 100 fps
+  { clip = "pexels_14536359.mp4", start = 10.0, duration = 2.4 }, # snowy forest
+  { clip = "pexels_35548231.mp4", start = 5.0, duration = 3.0 },  # snowy forest (similar-looking cut)
+]
+
+# Dissolves and dips to black, plus a hard cut into flashing fireworks.
+[[sequence]]
+name = "dissolves_fades"
+segments = [
+  { clip = "pexels_35273867.mp4", start = 3.0, duration = 4.0 },                                                   # beach at sunrise
+  { clip = "pexels_33737498.mp4", start = 10.0, duration = 4.0, transition = "dissolve", transition_duration = 1.0 }, # lake timelapse
+  { clip = "pexels_27060905.mp4", start = 5.0, duration = 4.0, transition = "fade", transition_duration = 0.96 },     # river, drone
+  { clip = "pexels_40843781.mp4", start = 8.0, duration = 4.0, transition = "cut" },                                # fireworks
+  { clip = "pexels_28991474.mp4", start = 2.0, duration = 4.0, transition = "dissolve", transition_duration = 1.6 },  # night city timelapse
+  { clip = "pexels_6281193.mp4", start = 4.0, duration = 3.0, transition = "fade", transition_duration = 0.96 },      # dough
+  { clip = "pexels_4253724.mp4", start = 20.0, duration = 3.0, transition = "dissolve", transition_duration = 0.48 }, # burger
+]

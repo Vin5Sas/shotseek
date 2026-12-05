@@ -12,7 +12,7 @@ from typing import Annotated
 
 import typer
 
-from shotseek import __version__, config, manifest, probe
+from shotseek import __version__, config, manifest, probe, synth
 from shotseek.log import get_logger, setup_logging
 
 app = typer.Typer(add_completion=False, help="Semantic search over video footage.")
@@ -135,7 +135,11 @@ def validate(
     ] = None,
     schema_path: Annotated[
         Path | None,
-        typer.Option("--schema", help="Schema TOML (default: SHOTSEEK_SCHEMA)."),
+        typer.Option(
+            "--schema",
+            help="Schema TOML (default: <manifest>.schema.toml next to --manifest, "
+            "else SHOTSEEK_SCHEMA).",
+        ),
     ] = None,
     media_dir: Annotated[
         Path | None,
@@ -143,8 +147,13 @@ def validate(
     ] = None,
 ) -> None:
     """Check a manifest against its schema and the clips on disk."""
+    if schema_path is None:
+        schema_path = (
+            manifest_path.with_suffix(".schema.toml")
+            if manifest_path
+            else config.MANIFEST_SCHEMA
+        )
     manifest_path = manifest_path or config.MANIFEST
-    schema_path = schema_path or config.MANIFEST_SCHEMA
     media_dir = media_dir or config.RAW_DIR
     try:
         schema = manifest.load_schema(schema_path)
@@ -184,12 +193,21 @@ def probe_cmd(
         Path | None,
         typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
     ] = None,
+    save: Annotated[
+        bool,
+        typer.Option(
+            "--save", help="Save the table to <data>/cache/probe_<folder name>.csv."
+        ),
+    ] = False,
     csv_path: Annotated[
-        Path | None, typer.Option("--csv", help="Also save the table to this CSV file.")
+        Path | None,
+        typer.Option("--csv", help="Save the table to this CSV file instead."),
     ] = None,
 ) -> None:
     """Show resolution, frame rate, duration and orientation of every video."""
     media_dir = media_dir or config.RAW_DIR
+    if save and csv_path is None:
+        csv_path = config.CACHE_DIR / f"probe_{media_dir.resolve().name}.csv"
     if not media_dir.is_dir():
         log.error("clips folder not found: %s", media_dir)
         raise typer.Exit(code=1)
@@ -231,6 +249,7 @@ def probe_cmd(
 
     if csv_path and results:
         rows = [r.to_row() for r in results]
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
         with open(csv_path, "w", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
@@ -239,6 +258,65 @@ def probe_cmd(
     if errors:
         log.error("%d file(s) could not be read", len(errors))
         raise typer.Exit(code=1)
+
+
+@app.command(name="make-shot-tests")
+def make_shot_tests(
+    spec_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--spec",
+            help="Sequence spec TOML (default: <data>/shot_tests_synth.spec.toml).",
+        ),
+    ] = None,
+    media_dir: Annotated[
+        Path | None,
+        typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out", help="Output folder (default: <data>/shot_tests/synth)."),
+    ] = None,
+) -> None:
+    """Build test sequences with known cuts, dissolves and fades (for shot detection)."""
+    spec_path = spec_path or config.SHOT_TESTS_SYNTH_SPEC
+    media_dir = media_dir or config.RAW_DIR
+    out_dir = out_dir or config.SHOT_TESTS_DIR / "synth"
+    try:
+        spec = synth.load_spec(spec_path)
+        written = synth.build(spec, media_dir, out_dir)
+    except (OSError, synth.SpecError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from exc
+    log.info("wrote %d sequence(s) to %s", len(written), out_dir)
+
+
+@app.command(name="init-schema")
+def init_schema(
+    manifest_path: Annotated[Path, typer.Argument(help="An existing manifest CSV.")],
+    out_path: Annotated[
+        Path | None,
+        typer.Option("--out", help="Where to write (default: <manifest>.schema.toml)."),
+    ] = None,
+    force: Annotated[
+        bool, typer.Option("--force", help="Overwrite an existing file.")
+    ] = False,
+) -> None:
+    """Draft a schema from an existing CSV, for you to review and adjust."""
+    out_path = out_path or manifest_path.with_suffix(".schema.toml")
+    if out_path.exists() and not force:
+        log.error("%s already exists (use --force to overwrite)", out_path)
+        raise typer.Exit(code=1)
+    try:
+        rows = manifest.read_rows(manifest_path)
+        text = manifest.infer_schema(rows, manifest_path.name)
+    except (OSError, ValueError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from exc
+    out_path.write_text(text, encoding="utf-8")
+    log.info(
+        "wrote %s: review the inferred kinds and values, then run validate", out_path
+    )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,58 @@
+# Schema for data/shot_tests_real.csv: credits and rough cut times for the
+# real edited clips in data/shot_tests/real/ (shot-detection testing only;
+# these clips are not part of the searchable demo dataset).
+# Check with:
+#   uv run shotseek validate --manifest data/shot_tests_real.csv --media data/shot_tests/real
+
+[manifest]
+key = "filename"            # path of the clip relative to data/shot_tests/real
+forbid_smart_quotes = true
+
+[columns.filename]
+kind = "text"
+pattern = '^[a-z]+_\d+\.mp4$'
+hint = "<source>_<id>.mp4, id from the source page URL"
+
+[columns.source]
+kind = "text"
+pattern = '^[a-z]+$'
+hint = "lowercase, e.g. pexels"
+
+[columns.source_url]
+kind = "url"
+
+[columns.author]
+kind = "text"
+
+[columns.license]
+kind = "text"
+
+# Approximate time of each cut in seconds, in order, e.g. 3.2;7.96;12.4
+# Leave empty if the clip has not been annotated yet. Scored with a tolerance,
+# because scrubbing by hand is not frame-exact.
+[columns.cuts_s]
+kind = "tags"
+separator = ";"
+pattern = '^\d+(\.\d+)?$'
+hint = "seconds, e.g. 3.2;7.96"
+max_items = 100
+required = false
+
+[columns.notes]
+kind = "text"
+required = false
+max_words = 40
+
+[[cross_checks]]
+name = "filename id does not match the id in source_url"
+left = "filename"
+left_pattern = '_(\d+)\.'
+right = "source_url"
+right_pattern = '(\d+)/?$'
+
+[[cross_checks]]
+name = "filename prefix does not match source"
+left = "filename"
+left_pattern = '^([a-z]+)_'
+right = "source"
+right_pattern = '^(.+)$'

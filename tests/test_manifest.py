@@ -6,6 +6,7 @@ the real mistakes found while building it.
 """
 
 import re
+import tomllib
 
 import pytest
 
@@ -200,3 +201,95 @@ DEMO_MISTAKES = [
 def test_demo_mistakes_are_caught(demo_schema, column, value, expected):
     errors = manifest.validate([dict(DEMO_ROW, **{column: value})], demo_schema)
     assert any(expected in e for e in errors), errors
+
+
+# ------------------------------------------------- part 3: other shipped schemas
+
+REAL_ROW = {
+    "filename": "pexels_123456.mp4",
+    "source": "pexels",
+    "source_url": "https://www.pexels.com/video/travel-montage-123456/",
+    "author": "Someone",
+    "license": "Pexels License",
+    "cuts_s": "3.2;7.96;12.4",
+    "notes": "",
+}
+
+
+@pytest.fixture
+def real_schema():
+    return manifest.load_schema(config.SHOT_TESTS_REAL_CSV.with_suffix(".schema.toml"))
+
+
+def test_real_clips_schema_accepts_good_rows(real_schema):
+    assert manifest.validate([dict(REAL_ROW)], real_schema) == []
+    assert (
+        manifest.validate([dict(REAL_ROW, cuts_s="")], real_schema) == []
+    )  # not annotated yet
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "expected"),
+    [
+        ("cuts_s", "3.2;abc", "do not match the expected format"),
+        ("cuts_s", "3,2", "do not match the expected format"),
+        ("filename", "pexels_999.mp4", "filename id does not match"),
+    ],
+)
+def test_real_clips_schema_catches_mistakes(real_schema, column, value, expected):
+    errors = manifest.validate([dict(REAL_ROW, **{column: value})], real_schema)
+    assert any(expected in e for e in errors), errors
+
+
+def test_real_clips_csv_has_the_schema_columns(real_schema):
+    with open(config.SHOT_TESTS_REAL_CSV, encoding="utf-8") as f:
+        header = f.readline().strip().split(",")
+    assert header == list(real_schema.columns)
+
+
+# ----------------------------------------------------- part 4: schema inference
+
+
+def test_inferred_schema_validates_its_own_rows():
+    rows = [
+        {
+            "id": f"clip{i}",
+            "mood": m,
+            "tags": t,
+            "link": f"https://x.org/{i}",
+            "note": n,
+        }
+        for i, (m, t, n) in enumerate(
+            [
+                ("calm", "rain;city", ""),
+                ("tense", "car", "dusk"),
+                ("calm", "rain", ""),
+                ("tense", "city;car", ""),
+            ]
+        )
+    ]
+    text = manifest.infer_schema(rows, "toy.csv")
+    schema = manifest.parse_schema(tomllib.loads(text))
+    assert schema.key == "id"
+    kinds = {name: spec.kind for name, spec in schema.columns.items()}
+    assert kinds == {
+        "id": "text",
+        "mood": "choice",
+        "tags": "tags",
+        "link": "url",
+        "note": "text",
+    }
+    assert schema.columns["mood"].values == frozenset({"calm", "tense"})
+    assert schema.columns["note"].required is False
+    assert manifest.validate(rows, schema) == []
+
+
+def test_infer_demo_manifest_round_trips():
+    rows = manifest.read_rows(config.MANIFEST)
+    schema = manifest.parse_schema(tomllib.loads(manifest.infer_schema(rows)))
+    assert manifest.validate(rows, schema) == []
+
+
+def test_infer_needs_a_unique_column():
+    with pytest.raises(ValueError, match="unique"):
+        manifest.infer_schema([{"a": "x"}, {"a": "x"}])

@@ -30,6 +30,11 @@ DATA_DIR = _env_path("SHOTSEEK_DATA", ROOT / "data")
 RAW_DIR = _env_path("SHOTSEEK_RAW", DATA_DIR / "raw")
 CACHE_DIR = DATA_DIR / "cache"  # keyframes, thumbnails (M2)
 INDEX_DIR = DATA_DIR / "index"  # FAISS + SQLite (M3)
+# Shot-detection test footage: real/ (downloaded) and synth/ (generated).
+SHOT_TESTS_DIR = DATA_DIR / "shot_tests"
+# Committed descriptions of that footage, kept at data/ level.
+SHOT_TESTS_SYNTH_SPEC = DATA_DIR / "shot_tests_synth.spec.toml"
+SHOT_TESTS_REAL_CSV = DATA_DIR / "shot_tests_real.csv"
 MANIFEST = _env_path("SHOTSEEK_MANIFEST", DATA_DIR / "demo_manifest.csv")
 MANIFEST_SCHEMA = _env_path("SHOTSEEK_SCHEMA", MANIFEST.with_suffix(".schema.toml"))
 

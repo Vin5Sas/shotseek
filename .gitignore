@@ -23,3 +23,4 @@ data/*
 notebooks/output/
 notebooks/scratch*
 !data/demo_manifest.schema.toml
+!data/shot_tests_*
