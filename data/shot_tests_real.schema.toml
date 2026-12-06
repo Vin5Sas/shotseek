@@ -1,6 +1,7 @@
 # Schema for data/shot_tests_real.csv: credits and rough cut times for the
 # real edited clips in data/shot_tests/real/ (shot-detection testing only;
-# these clips are not part of the searchable demo dataset).
+# these clips are not part of the searchable demo dataset). Clips may come
+# from any source, so only source-independent rules belong here.
 # Check with:
 #   uv run shotseek validate --manifest data/shot_tests_real.csv --media data/shot_tests/real
 
@@ -10,13 +11,13 @@ forbid_smart_quotes = true
 
 [columns.filename]
 kind = "text"
-pattern = '^[a-z]+_\d+\.mp4$'
-hint = "<source>_<id>.mp4, id from the source page URL"
+pattern = '^[a-z0-9]+_[a-z0-9_-]+\.(mp4|mov|m4v|mkv|mxf|avi|webm)$'
+hint = "<source>_<name>.<ext>, lowercase, e.g. blender_spring_part1.mp4"
 
 [columns.source]
 kind = "text"
-pattern = '^[a-z]+$'
-hint = "lowercase, e.g. pexels"
+pattern = '^[a-z0-9]+$'
+hint = "lowercase, e.g. blender, pexels"
 
 [columns.source_url]
 kind = "url"
@@ -44,15 +45,8 @@ required = false
 max_words = 40
 
 [[cross_checks]]
-name = "filename id does not match the id in source_url"
-left = "filename"
-left_pattern = '_(\d+)\.'
-right = "source_url"
-right_pattern = '(\d+)/?$'
-
-[[cross_checks]]
 name = "filename prefix does not match source"
 left = "filename"
-left_pattern = '^([a-z]+)_'
+left_pattern = '^([a-z0-9]+)_'
 right = "source"
 right_pattern = '^(.+)$'
