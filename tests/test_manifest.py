@@ -205,12 +205,13 @@ def test_demo_mistakes_are_caught(demo_schema, column, value, expected):
 
 # ------------------------------------------------- part 3: other shipped schemas
 
+# Real clips may come from any source, so the schema must accept any of them.
 REAL_ROW = {
-    "filename": "pexels_123456.mp4",
-    "source": "pexels",
-    "source_url": "https://www.pexels.com/video/travel-montage-123456/",
-    "author": "Someone",
-    "license": "Pexels License",
+    "filename": "blender_spring_part1.mp4",
+    "source": "blender",
+    "source_url": "https://studio.blender.org/films/spring/",
+    "author": "Blender Studio",
+    "license": "CC BY 4.0",
     "cuts_s": "3.2;7.96;12.4",
     "notes": "",
 }
@@ -221,11 +222,33 @@ def real_schema():
     return manifest.load_schema(config.SHOT_TESTS_REAL_CSV.with_suffix(".schema.toml"))
 
 
-def test_real_clips_schema_accepts_good_rows(real_schema):
-    assert manifest.validate([dict(REAL_ROW)], real_schema) == []
-    assert (
-        manifest.validate([dict(REAL_ROW, cuts_s="")], real_schema) == []
-    )  # not annotated yet
+@pytest.mark.parametrize(
+    ("filename", "source", "url"),
+    [
+        (
+            "blender_spring_part1.mp4",
+            "blender",
+            "https://studio.blender.org/films/spring/",
+        ),
+        (
+            "pexels_123456.mp4",
+            "pexels",
+            "https://www.pexels.com/video/travel-montage-123456/",
+        ),
+        (
+            "archive_newsreel-1952.mov",
+            "archive",
+            "https://archive.org/details/newsreel",
+        ),
+    ],
+)
+def test_real_clips_schema_accepts_any_source(real_schema, filename, source, url):
+    row = dict(REAL_ROW, filename=filename, source=source, source_url=url)
+    assert manifest.validate([row], real_schema) == []
+
+
+def test_real_clips_cut_times_are_optional(real_schema):
+    assert manifest.validate([dict(REAL_ROW, cuts_s="")], real_schema) == []
 
 
 @pytest.mark.parametrize(
@@ -233,12 +256,32 @@ def test_real_clips_schema_accepts_good_rows(real_schema):
     [
         ("cuts_s", "3.2;abc", "do not match the expected format"),
         ("cuts_s", "3,2", "do not match the expected format"),
-        ("filename", "pexels_999.mp4", "filename id does not match"),
+        ("filename", "vimeo_spring.mp4", "filename prefix does not match source"),
+        ("filename", "Spring Part 1.mp4", "does not match the expected format"),
+        ("filename", "blender_spring.txt", "does not match the expected format"),
     ],
 )
 def test_real_clips_schema_catches_mistakes(real_schema, column, value, expected):
     errors = manifest.validate([dict(REAL_ROW, **{column: value})], real_schema)
     assert any(expected in e for e in errors), errors
+
+
+def test_real_clips_csv_is_valid(real_schema):
+    rows = manifest.read_rows(config.SHOT_TESTS_REAL_CSV)
+    if not rows:
+        pytest.skip("no real clips listed yet")
+    errors = manifest.validate(rows, real_schema)
+    assert errors == [], "\n".join(errors)
+
+
+def test_real_clips_files_match_csv(real_schema):
+    real_dir = config.SHOT_TESTS_DIR / "real"
+    rows = manifest.read_rows(config.SHOT_TESTS_REAL_CSV)
+    if not rows or not real_dir.is_dir():
+        pytest.skip("no real clips present (expected on CI)")
+    no_file, not_listed = manifest.missing_files(rows, real_schema, real_dir)
+    assert no_file == [], f"listed but missing: {no_file}"
+    assert not_listed == [], f"present but not listed: {not_listed}"
 
 
 def test_real_clips_csv_has_the_schema_columns(real_schema):
