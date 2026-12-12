@@ -1,0 +1,34 @@
+# Runs on every push to main and on every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read          # the job only reads the repo; it can't push or change anything
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    env:
+      HF_HUB_OFFLINE: "1" # same rule as on your Mac: no surprise model downloads
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libgl1
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true  # keep downloaded packages between runs
+
+      - name: Install the project exactly as locked
+        run: uv sync --locked
+
+      - name: Pre-commit checks (ruff check, ruff format, nbstripout)
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+
+      - name: Tests
+        run: uv run pytest -q
