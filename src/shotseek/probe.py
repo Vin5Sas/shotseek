@@ -136,7 +136,12 @@ def info_from_ffprobe(data: dict, key: str) -> VideoInfo:
 
 
 def run_ffprobe(path: Path) -> dict:
-    """Run ffprobe on one file and return its parsed JSON."""
+    """Run ffprobe on one file and return its parsed JSON.
+
+    The path is passed as an absolute path in an argument list: no shell is
+    involved, and a name starting with '-' cannot be mistaken for an option.
+    """
+    path = path.resolve()
     exe = shutil.which("ffprobe")
     if exe is None:
         raise ProbeError("ffprobe not found on PATH (install ffmpeg)")

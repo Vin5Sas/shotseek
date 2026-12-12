@@ -5,6 +5,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
 from importlib import metadata
 from pathlib import Path
@@ -12,7 +13,16 @@ from typing import Annotated
 
 import typer
 
-from shotseek import __version__, config, manifest, probe, synth
+from shotseek import (
+    __version__,
+    config,
+    keyframes,
+    manifest,
+    media,
+    probe,
+    shots,
+    synth,
+)
 from shotseek.log import get_logger, setup_logging
 
 app = typer.Typer(add_completion=False, help="Semantic search over video footage.")
@@ -317,6 +327,80 @@ def init_schema(
     log.info(
         "wrote %s: review the inferred kinds and values, then run validate", out_path
     )
+
+
+@app.command(name="shots")
+def shots_cmd(
+    media_dir: Annotated[
+        Path | None,
+        typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
+    ] = None,
+    threshold: Annotated[
+        float,
+        typer.Option(
+            "--threshold", help="AdaptiveDetector threshold (lower finds more cuts)."
+        ),
+    ] = 3.0,
+    min_shot: Annotated[
+        float, typer.Option("--min-shot", help="Shortest allowed shot, in seconds.")
+    ] = 0.5,
+    detect_fades: Annotated[
+        bool,
+        typer.Option(
+            "--detect-fades",
+            help="Also detect dips to black (false cuts in dark scenes).",
+        ),
+    ] = False,
+    save_keyframes: Annotated[
+        bool,
+        typer.Option(
+            "--keyframes", help="Also save keyframes and thumbnails to <data>/cache."
+        ),
+    ] = False,
+) -> None:
+    """Detect the shots in every video (and optionally save keyframes)."""
+    media_dir = media_dir or config.RAW_DIR
+    videos = media.find_videos(media_dir)
+    if not videos:
+        log.warning("no videos found in %s", media_dir)
+        return
+    settings = shots.ShotSettings(
+        adaptive_threshold=threshold, min_shot_s=min_shot, detect_fades=detect_fades
+    )
+    t0 = time.time()
+    n_shots = n_keys = 0
+    errors = []
+    multi = []
+    for path in videos:
+        key = media.media_key(path, media_dir)
+        try:
+            found, fps = shots.detect_shots(path, settings)
+        except shots.ShotError as exc:
+            errors.append(str(exc))
+            continue
+        n_shots += len(found)
+        cid = media.clip_id(path)
+        starts = ", ".join(f"{s.start_s:g}" for s in found[1:8]) + (
+            " ..." if len(found) > 8 else ""
+        )
+        note = f"cuts at {starts} s" if len(found) > 1 else ""
+        if len(found) > 1:
+            multi.append(key)
+        if save_keyframes:
+            keys = keyframes.extract_keyframes(
+                path, found, fps, cid, config.KEYFRAMES_DIR, config.THUMBS_DIR
+            )
+            n_keys += len(keys)
+            note = (note + f"  [{len(keys)} keyframes]").strip()
+        typer.echo(f"  {key:<40} {cid}  {len(found):>3} shot(s)  {note}")
+    for err in errors:
+        typer.echo(f"  !! {err}")
+    summary = f"\n{len(videos) - len(errors)} videos, {n_shots} shots, {len(multi)} with cuts, {time.time() - t0:.0f} s"
+    if save_keyframes:
+        summary += f"; {n_keys} keyframes in {config.KEYFRAMES_DIR}"
+    typer.echo(summary)
+    if errors:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

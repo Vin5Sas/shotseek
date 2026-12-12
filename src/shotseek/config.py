@@ -28,7 +28,9 @@ def _env_path(var: str, default: Path) -> Path:
 ROOT = _env_path("SHOTSEEK_ROOT", _DEFAULT_ROOT)
 DATA_DIR = _env_path("SHOTSEEK_DATA", ROOT / "data")
 RAW_DIR = _env_path("SHOTSEEK_RAW", DATA_DIR / "raw")
-CACHE_DIR = DATA_DIR / "cache"  # keyframes, thumbnails (M2)
+CACHE_DIR = DATA_DIR / "cache"  # generated files: probe tables, keyframes, thumbnails
+KEYFRAMES_DIR = CACHE_DIR / "keyframes"  # <clip_id>/<shot>_<k>.jpg
+THUMBS_DIR = CACHE_DIR / "thumbs"  # same names, small
 INDEX_DIR = DATA_DIR / "index"  # FAISS + SQLite (M3)
 # Shot-detection test footage: real/ (downloaded) and synth/ (generated).
 SHOT_TESTS_DIR = DATA_DIR / "shot_tests"

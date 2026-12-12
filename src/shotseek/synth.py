@@ -233,7 +233,7 @@ def ffmpeg_command(seq: Sequence, spec: Spec, media: Path, out: Path) -> list[st
             "-t",
             f"{seg.duration}",
             "-i",
-            str(media / seg.clip),
+            str((media / seg.clip).resolve()),
         ]
     parts = []
     for i in range(len(seq.segments)):
