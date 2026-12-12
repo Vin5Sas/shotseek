@@ -229,7 +229,7 @@ def ingest(
 
 
 def write_tables(out_dir: Path, present: set[str] | None = None) -> dict[str, int]:
-    """Flatten the records into clips.csv, shots.csv and keyframes.csv.
+    """Flatten the records into clips.csv, shots.csv and keyframes.csv, sorted by path.
 
     Only clips in `present` (clip IDs found on disk this run) are included, so
     the tables never list videos that are no longer there.
@@ -260,6 +260,9 @@ def write_tables(out_dir: Path, present: set[str] | None = None) -> dict[str, in
         shot_rows += [{**base, **s} for s in rec["shots"]]
         key_rows += [{**base, **k} for k in rec["keyframes"]]
 
+    clips.sort(key=lambda r: r["path"].casefold())
+    shot_rows.sort(key=lambda r: (r["path"].casefold(), r["shot_index"]))
+    key_rows.sort(key=lambda r: (r["path"].casefold(), r["shot_index"], r["k"]))
     tables = {"clips.csv": clips, "shots.csv": shot_rows, "keyframes.csv": key_rows}
     for name, rows in tables.items():
         if not rows:

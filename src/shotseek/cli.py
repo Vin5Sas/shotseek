@@ -404,6 +404,10 @@ def shots_cmd(
         raise typer.Exit(code=1)
 
 
+def _elapsed(seconds: float) -> str:
+    return "<1 s" if seconds < 1 else f"{seconds:.0f} s"
+
+
 @app.command(name="ingest")
 def ingest_cmd(
     media_dir: Annotated[
@@ -457,9 +461,12 @@ def ingest_cmd(
         keyframe_every_s=every,
     )
 
+    keys = [media.media_key(p, media_dir) for p in media.find_videos(media_dir)]
+    width = max((len(k) for k in keys), default=0)
+
     def show(status: str, key: str, detail: str) -> None:
         if status != "unchanged":
-            typer.echo(f"  {status:<9} {key}  {detail}".rstrip())
+            typer.echo(f"  {status:<9} {key:<{width}}  {detail}".rstrip())
 
     t0 = time.time()
     report = ingest.ingest(
@@ -469,7 +476,7 @@ def ingest_cmd(
         typer.echo(f"  missing   {path}  (record kept; clip not found on disk)")
     counts = ", ".join(f"{n} {s}" for s, n in sorted(report.counts.items()))
     typer.echo(
-        f"\ncollection '{name}': {counts or 'no videos'} in {time.time() - t0:.0f} s"
+        f"\ncollection '{name}': {counts or 'no videos'} in {_elapsed(time.time() - t0)}"
     )
     typer.echo(f"tables: {out_dir}/clips.csv, shots.csv, keyframes.csv")
     if report.errors:
