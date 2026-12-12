@@ -16,6 +16,7 @@ import typer
 from shotseek import (
     __version__,
     config,
+    ingest,
     keyframes,
     manifest,
     media,
@@ -400,6 +401,78 @@ def shots_cmd(
         summary += f"; {n_keys} keyframes in {config.KEYFRAMES_DIR}"
     typer.echo(summary)
     if errors:
+        raise typer.Exit(code=1)
+
+
+@app.command(name="ingest")
+def ingest_cmd(
+    media_dir: Annotated[
+        Path | None,
+        typer.Option("--media", help="Clips folder (default: SHOTSEEK_RAW)."),
+    ] = None,
+    collection: Annotated[
+        str | None,
+        typer.Option(
+            "--collection",
+            help="Name for this set of clips (default: the folder name).",
+        ),
+    ] = None,
+    threshold: Annotated[
+        float,
+        typer.Option(
+            "--threshold", help="AdaptiveDetector threshold (lower finds more cuts)."
+        ),
+    ] = 3.0,
+    min_shot: Annotated[
+        float, typer.Option("--min-shot", help="Shortest allowed shot, in seconds.")
+    ] = 0.5,
+    detect_fades: Annotated[
+        bool,
+        typer.Option(
+            "--detect-fades",
+            help="Also detect dips to black (false cuts in dark scenes).",
+        ),
+    ] = False,
+    every: Annotated[
+        float,
+        typer.Option(
+            "--keyframe-every", help="One keyframe per this many seconds of shot."
+        ),
+    ] = 10.0,
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-process every clip.")
+    ] = False,
+) -> None:
+    """Probe, detect shots and save keyframes for a folder; write the shot tables. Incremental."""
+    media_dir = (media_dir or config.RAW_DIR).resolve()
+    if not media_dir.is_dir():
+        log.error("clips folder not found: %s", media_dir)
+        raise typer.Exit(code=1)
+    name = collection or media_dir.name
+    out_dir = config.INGEST_DIR / name
+    settings = ingest.IngestSettings(
+        detection=shots.ShotSettings(
+            adaptive_threshold=threshold, min_shot_s=min_shot, detect_fades=detect_fades
+        ),
+        keyframe_every_s=every,
+    )
+
+    def show(status: str, key: str, detail: str) -> None:
+        if status != "unchanged":
+            typer.echo(f"  {status:<9} {key}  {detail}".rstrip())
+
+    t0 = time.time()
+    report = ingest.ingest(
+        media_dir, out_dir, config.CACHE_DIR, settings, force=force, on_clip=show
+    )
+    for path in report.missing:
+        typer.echo(f"  missing   {path}  (record kept; clip not found on disk)")
+    counts = ", ".join(f"{n} {s}" for s, n in sorted(report.counts.items()))
+    typer.echo(
+        f"\ncollection '{name}': {counts or 'no videos'} in {time.time() - t0:.0f} s"
+    )
+    typer.echo(f"tables: {out_dir}/clips.csv, shots.csv, keyframes.csv")
+    if report.errors:
         raise typer.Exit(code=1)
 
 
