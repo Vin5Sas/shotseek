@@ -289,6 +289,17 @@ def add_vectors(
         )
 
 
+def indexed_models(conn: sqlite3.Connection) -> list[str]:
+    """Names of the models that have at least one vector in this index."""
+    return [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM models m WHERE EXISTS "
+            "(SELECT 1 FROM embeddings e WHERE e.model = m.name) ORDER BY name"
+        )
+    ]
+
+
 def model_info(conn: sqlite3.Connection, model: str) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM models WHERE name = ?", (model,)).fetchone()
     if row is None:

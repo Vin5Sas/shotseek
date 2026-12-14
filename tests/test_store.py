@@ -3,79 +3,15 @@
 Uses small hand-made tables and vectors, so no video, model or GPU is needed.
 """
 
-import csv
 import importlib.util
 
 import numpy as np
 import pytest
+from helpers import write_ingest_tables
 
 from shotseek import store
 
 DIM = 4
-
-
-def _write(path, rows):
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
-
-
-def _tables(folder, clips):
-    """clips: {clip_id: [keyframe count per shot, ...]} -> writes clips/shots/keyframes.csv."""
-    folder.mkdir(parents=True, exist_ok=True)
-    c_rows, s_rows, k_rows = [], [], []
-    for cid, shots in clips.items():
-        c_rows.append(
-            {
-                "clip_id": cid,
-                "path": f"{cid}.mp4",
-                "duration_s": 10.0 * len(shots),
-                "fps": 24,
-                "fps_exact": "24/1",
-                "width": 1920,
-                "height": 1080,
-                "orientation": "landscape",
-                "codec": "h264",
-                "shots": len(shots),
-                "keyframes": sum(shots),
-                "settings_id": "x",
-                "ingested_at": "now",
-            }
-        )
-        for si, n_keys in enumerate(shots, start=1):
-            start = (si - 1) * 240
-            s_rows.append(
-                {
-                    "clip_id": cid,
-                    "path": f"{cid}.mp4",
-                    "shot_index": si,
-                    "start_frame": start,
-                    "end_frame": start + 240,
-                    "start_s": start / 24,
-                    "end_s": (start + 240) / 24,
-                    "duration_s": 10.0,
-                    "start_tc": "00:00:00:00",
-                    "end_tc": "00:00:10:00",
-                }
-            )
-            for k in range(1, n_keys + 1):
-                k_rows.append(
-                    {
-                        "clip_id": cid,
-                        "path": f"{cid}.mp4",
-                        "shot_index": si,
-                        "k": k,
-                        "frame": start + 60 * k,
-                        "time_s": (start + 60 * k) / 24,
-                        "sharpness": 100.0,
-                        "keyframe": f"keyframes/{cid}/s{si:04d}_k{k:02d}.jpg",
-                        "thumb": f"thumbs/{cid}/s{si:04d}_k{k:02d}.jpg",
-                    }
-                )
-    _write(folder / "clips.csv", c_rows)
-    _write(folder / "shots.csv", s_rows)
-    _write(folder / "keyframes.csv", k_rows)
 
 
 def _ids(conn):
@@ -99,7 +35,7 @@ def db(tmp_path):
 
 def _with_vectors(conn, tmp, clips):
     """Sync the given tables and give every keyframe a random vector."""
-    _tables(tmp / "ingest", clips)
+    write_ingest_tables(tmp / "ingest", clips)
     store.sync_tables(conn, tmp / "ingest")
     store.register_model(conn, "fake", "toy", "none", DIM)
     todo = store.keyframes_without_vectors(conn, "fake")
@@ -114,7 +50,7 @@ def _with_vectors(conn, tmp, clips):
 
 def test_sync_is_incremental_and_keeps_ids(db):
     conn, tmp = db
-    _tables(tmp / "ingest", {"aaa": [1, 2], "bbb": [1]})
+    write_ingest_tables(tmp / "ingest", {"aaa": [1, 2], "bbb": [1]})
     r = store.sync_tables(conn, tmp / "ingest")
     assert (r.clips, r.keyframes_added, r.keyframes_removed) == (2, 4, 0)
     before = _ids(conn)
@@ -123,7 +59,9 @@ def test_sync_is_incremental_and_keeps_ids(db):
     assert (r.keyframes_added, r.keyframes_removed) == (0, 0)
     assert _ids(conn) == before
 
-    _tables(tmp / "ingest", {"aaa": [1, 3]})  # bbb gone; aaa shot 2 gained a keyframe
+    write_ingest_tables(
+        tmp / "ingest", {"aaa": [1, 3]}
+    )  # bbb gone; aaa shot 2 gained a keyframe
     r = store.sync_tables(conn, tmp / "ingest")
     assert (r.keyframes_added, r.keyframes_removed, r.clips_removed) == (1, 1, 1)
     after = _ids(conn)
@@ -142,7 +80,9 @@ def test_vectors_are_normalised_and_follow_keyframes(db):
     )  # full precision
     assert np.allclose(np.linalg.norm(vecs, axis=1), 1.0)
 
-    _tables(tmp / "ingest", {"aaa": [2]})  # removing a clip removes its vectors too
+    write_ingest_tables(
+        tmp / "ingest", {"aaa": [2]}
+    )  # removing a clip removes its vectors too
     store.sync_tables(conn, tmp / "ingest")
     assert conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0] == 2
 
@@ -152,7 +92,7 @@ def test_generation_counts_every_vector_change(db):
     _with_vectors(conn, tmp, {"aaa": [2], "bbb": [1]})
     g1 = store.model_info(conn, "fake")["generation"]
     assert g1 > 0
-    _tables(tmp / "ingest", {"aaa": [2]})
+    write_ingest_tables(tmp / "ingest", {"aaa": [2]})
     store.sync_tables(conn, tmp / "ingest")  # cascaded deletes fire the trigger too
     assert store.model_info(conn, "fake")["generation"] > g1
 
@@ -226,7 +166,7 @@ def test_matrix_is_memory_mapped_and_rebuilt_on_change(db):
     assert sorted(p.name for p in index_dir.glob("fake.g*.npy")) == first
     del index, again
 
-    _tables(tmp / "ingest", {"aaa": [1], "bbb": [1], "ccc": [1]})
+    write_ingest_tables(tmp / "ingest", {"aaa": [1], "bbb": [1], "ccc": [1]})
     store.sync_tables(conn, tmp / "ingest")
     todo = store.keyframes_without_vectors(conn, "fake")
     store.add_vectors(conn, "fake", [todo[0]["id"]], _unit([[0, 0, 0, 1]]))
@@ -238,7 +178,7 @@ def test_matrix_is_memory_mapped_and_rebuilt_on_change(db):
 
 def test_empty_model_builds_and_searches(db):
     conn, tmp = db
-    _tables(tmp / "ingest", {"aaa": [1]})
+    write_ingest_tables(tmp / "ingest", {"aaa": [1]})
     store.sync_tables(conn, tmp / "ingest")
     store.register_model(conn, "fake", "toy", "none", DIM)
     index = store.open_index(conn, tmp / "index", "fake")
@@ -248,7 +188,7 @@ def test_empty_model_builds_and_searches(db):
 
 def test_search_returns_best_keyframe_per_shot(db):
     conn, tmp = db
-    _tables(
+    write_ingest_tables(
         tmp / "ingest", {"aaa": [3], "bbb": [1, 1]}
     )  # aaa: one shot with 3 keyframes
     store.sync_tables(conn, tmp / "ingest")

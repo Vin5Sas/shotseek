@@ -16,12 +16,14 @@ import typer
 from shotseek import (
     __version__,
     config,
+    embed,
     ingest,
     keyframes,
     manifest,
     media,
     probe,
     shots,
+    store,
     synth,
 )
 from shotseek.log import get_logger, setup_logging
@@ -525,6 +527,137 @@ def ingest_cmd(
     typer.echo(f"tables: {out_dir}/clips.csv, shots.csv, keyframes.csv")
     if report.errors:
         raise typer.Exit(code=1)
+
+
+_COLLECTION = typer.Option(
+    "--collection", help="Ingested collection to use (default: raw, i.e. data/raw)."
+)
+_MODEL = typer.Option(
+    "--model",
+    help=f"Model: {', '.join(embed.MODELS)}. Default: $SHOTSEEK_MODEL, else "
+    f"{embed.DEFAULT_MODEL} (index) or the model the collection was indexed with (search).",
+)
+_WEIGHTS = typer.Option(
+    "--weights", help="Use this .safetensors file instead of looking it up."
+)
+_COMPACT = typer.Option(
+    "--compact", help="float16 search matrix: half the disk and memory, a bit slower."
+)
+
+
+def _open_db(collection: str):
+    db_path = config.INDEX_DIR / collection / store.DB_NAME
+    return store.connect(db_path), db_path.parent
+
+
+@app.command(name="index")
+def index_cmd(
+    collection: Annotated[str, _COLLECTION] = "raw",
+    model: Annotated[str | None, _MODEL] = None,
+    weights: Annotated[Path | None, _WEIGHTS] = None,
+    batch: Annotated[
+        int, typer.Option("--batch", min=1, max=512, help="Images per model call.")
+    ] = 32,
+    compact: Annotated[bool, _COMPACT] = False,
+) -> None:
+    """Embed a collection's keyframes and build its search index. Incremental."""
+    t0 = time.time()
+    model = model or config.MODEL or embed.DEFAULT_MODEL
+    try:
+        spec = embed.get_spec(model)
+        conn, index_dir = _open_db(collection)
+        report = store.sync_tables(conn, config.INGEST_DIR / collection)
+        store.register_model(conn, model, spec.arch, spec.tag, spec.dim)
+        todo = store.keyframes_without_vectors(conn, model)
+        typer.echo(
+            f"collection '{collection}': {report.clips} clips; keyframes "
+            f"+{report.keyframes_added} -{report.keyframes_removed}; "
+            f"{len(todo)} to embed with {model}"
+        )
+        if todo:
+            embedder = embed.load_embedder(model, weights)
+            done = 0
+            for start in range(0, len(todo), batch):
+                part = todo[start : start + batch]
+                paths = [config.CACHE_DIR / r["keyframe"] for r in part]
+                vectors, ok = embedder.encode_images(paths)
+                store.add_vectors(conn, model, [part[i]["id"] for i in ok], vectors)
+                done += len(ok)
+                typer.echo(f"  embedded {done}/{len(todo)}", nl=False)
+                typer.echo("\r", nl=False)
+            typer.echo(f"  embedded {done}/{len(todo)}")
+        index = store.open_index(
+            conn, index_dir, model, "float16" if compact else "float32"
+        )
+    except (store.StoreError, embed.EmbedError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    typer.echo(
+        f"index ready: {index.size} vectors ({index.vectors.dtype}) "
+        f"in {_elapsed(time.time() - t0)}; {index_dir}"
+    )
+
+
+def _search_model(conn, collection: str, model: str | None) -> str:
+    """--model, else $SHOTSEEK_MODEL, else the only model the collection was indexed with."""
+    if model or config.MODEL:
+        return model or config.MODEL
+    indexed = store.indexed_models(conn)
+    if len(indexed) == 1:
+        return indexed[0]
+    if not indexed:
+        raise store.StoreError(
+            f"collection '{collection}' has no vectors yet; run 'shotseek index'"
+        )
+    raise store.StoreError(
+        f"collection '{collection}' is indexed with several models "
+        f"({', '.join(indexed)}); choose one with --model"
+    )
+
+
+@app.command(name="search")
+def search_cmd(
+    query: Annotated[str, typer.Argument(help="What to look for, in plain words.")],
+    collection: Annotated[str, _COLLECTION] = "raw",
+    model: Annotated[str | None, _MODEL] = None,
+    weights: Annotated[Path | None, _WEIGHTS] = None,
+    top: Annotated[
+        int, typer.Option("--top", "-n", min=1, max=500, help="Shots to show.")
+    ] = 10,
+    compact: Annotated[bool, _COMPACT] = False,
+) -> None:
+    """Find the shots that best match a text description."""
+    try:
+        if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
+            raise store.StoreError(
+                f"no index for collection '{collection}'; run 'shotseek index' first"
+            )
+        conn, index_dir = _open_db(collection)
+        model = _search_model(conn, collection, model)
+        store.model_info(conn, model)  # fails early if this model was never indexed
+        index = store.open_index(
+            conn, index_dir, model, "float16" if compact else "float32"
+        )
+        embedder = embed.load_embedder(model, weights)
+        t0 = time.perf_counter()
+        query_vector = embedder.encode_text([query])[0]
+        hits = store.search(conn, index, query_vector, top_shots=top)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+    except (store.StoreError, embed.EmbedError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    if not hits:
+        typer.echo("no results (is the collection empty?)")
+        return
+    width = max(len(h["path"]) for h in hits)
+    for rank, h in enumerate(hits, start=1):
+        typer.echo(
+            f"{rank:>3}. {h['score']:.3f}  {h['path']:<{width}}  shot {h['shot_index']:<3} "
+            f"{h['start_tc']} - {h['end_tc']}"
+        )
+    typer.echo(
+        f"\n{len(hits)} shots from {index.size} keyframes in {elapsed_ms:.0f} ms"
+    )
 
 
 if __name__ == "__main__":

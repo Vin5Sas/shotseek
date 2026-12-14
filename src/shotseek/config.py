@@ -10,6 +10,7 @@ runs on the Mac, on Colab and later inside a ComfyUI node.
   SHOTSEEK_SCHEMA    manifest schema     (default: <manifest>.schema.toml)
   SHOTSEEK_VIDEO_EXTS  comma-separated video extensions (default: see below)
   SHOTSEEK_DEVICE    force a device      (mps | cuda | cpu)
+  SHOTSEEK_MODEL     default model for index/search (default: clip-b32)
   HF_HOME            model cache         (default if unset: <data>/models)
 """
 
@@ -56,6 +57,9 @@ os.environ.setdefault("HF_HOME", str(DATA_DIR / "models"))
 HF_HOME = Path(os.environ["HF_HOME"])
 
 VALID_DEVICES = ("mps", "cuda", "cpu")
+
+# Default model name for `index` and `search`; empty means shotseek's own default.
+MODEL = os.environ.get("SHOTSEEK_MODEL", "").strip()
 
 
 def ensure_dirs() -> None:

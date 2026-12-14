@@ -12,6 +12,8 @@ Files are named by clip ID and shot, never by the source file name:
 """
 
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -66,6 +68,28 @@ KEYFRAME_QUALITY = 85
 THUMB_WIDTH = 320
 
 
+def _write_jpeg(path: Path, image, quality: int) -> None:
+    """Encode in memory, write a new temporary file, then swap it in (os.replace).
+
+    Every write creates a fresh file: no half-written JPEG after a crash, and no
+    disk space inherited from a larger file it replaces (APFS keeps the old
+    allocation when a file is overwritten in place with less data).
+    """
+    import cv2
+
+    ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError(f"could not encode {path.name}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.tobytes())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def _resize_short(frame_bgr, short_side: int):
     """Scale so the shorter edge is `short_side`; never enlarge."""
     import cv2
@@ -99,8 +123,10 @@ def extract_keyframes(
     if not cap.isOpened():
         raise RuntimeError(f"{video_path.name}: cannot open video")
     kdir, tdir = keyframes_dir / clip_id, thumbs_dir / clip_id
-    kdir.mkdir(parents=True, exist_ok=True)
-    tdir.mkdir(parents=True, exist_ok=True)
+    for folder in (kdir, tdir):
+        folder.mkdir(parents=True, exist_ok=True)
+        for stale in folder.glob(".*.tmp"):  # left by a hard crash mid-write
+            stale.unlink(missing_ok=True)
     radius = max(1, round(search_s * float(fps)))
     step = max(1, radius // 3)
     result = []
@@ -135,12 +161,8 @@ def extract_keyframes(
                 thumb = cv2.resize(
                     big, (tw, round(h * tw / w)), interpolation=cv2.INTER_AREA
                 )
-                params = [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
-                if not (
-                    cv2.imwrite(str(kdir / name), big, params)
-                    and cv2.imwrite(str(tdir / name), thumb, params)
-                ):
-                    raise RuntimeError(f"{video_path.name}: could not write {name}")
+                _write_jpeg(kdir / name, big, jpeg_quality)
+                _write_jpeg(tdir / name, thumb, jpeg_quality)
                 result.append(
                     Keyframe(
                         shot_index=shot.index,
