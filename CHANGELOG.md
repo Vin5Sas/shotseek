@@ -6,6 +6,35 @@ follow [Semantic Versioning](https://semver.org/) from the first release.
 
 ## [Unreleased]
 
+### M3: index and text search
+
+#### Added
+- `shotseek index`: syncs a collection's ingest tables into SQLite (`data/index/<collection>/
+  shotseek.db`), embeds only keyframes without vectors (saved after every batch, so an
+  interrupted run resumes), and builds the search matrix. `--compact` for float16.
+- `shotseek search "TEXT"`: exact cosine search over all keyframes, best keyframe per shot,
+  ranked shots with path, shot number and timecode range.
+- `store.py`: SQLite schema (clips, shots, keyframes, models, embeddings), incremental sync that
+  keeps IDs and vectors of unchanged keyframes, per-model generation counter kept by triggers,
+  memory-mapped search matrix rebuilt under a new name when vectors change, chunked top-k, and a
+  `VectorIndex` interface for future approximate backends.
+- `embed.py`: CLIP ViT-B/32 and ViT-L/14 from local `.safetensors` files only (explicit path,
+  Hugging Face cache, or `$HF_HOME/manual/`); a missing file produces the download command
+  instead of a download.
+- Model choice: `--model`, then `$SHOTSEEK_MODEL`, then the collection's only indexed model.
+- `python -m shotseek.bench`: search benchmark on random vectors (speed, memory, float16
+  precision).
+- Keyframe size and quality options: `--keyframe-size`, `--jpeg-quality` on `ingest` and `shots`.
+
+#### Changed
+- Keyframes are sized by their short edge (480 px) at JPEG quality 85 instead of a 960 px long
+  edge at 90: about 40% less disk, and the same model detail for every aspect ratio.
+- Keyframes and thumbnails are written atomically (temporary file, then rename).
+
+#### Removed
+- `faiss-cpu`: its bundled OpenMP runtime clashes with torch's on macOS and aborts the process;
+  exact numpy search replaces it (about 20 ms per million vectors on an M5 Pro).
+
 ### M2: ingest
 
 #### Added
