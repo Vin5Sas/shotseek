@@ -34,7 +34,6 @@ _PACKAGES = {
     "torch": True,
     "torchvision": True,
     "open-clip-torch": True,
-    "faiss-cpu": True,
     "scenedetect": True,
     "opencv-python": True,
     "numpy": True,
@@ -358,6 +357,24 @@ def shots_cmd(
             "--keyframes", help="Also save keyframes and thumbnails to <data>/cache."
         ),
     ] = False,
+    keyframe_size: Annotated[
+        int,
+        typer.Option(
+            "--keyframe-size",
+            min=224,
+            max=4096,
+            help="Keyframe short edge in pixels (smaller saves disk; 224 is CLIP's input).",
+        ),
+    ] = keyframes.KEYFRAME_SHORT_SIDE,
+    jpeg_quality: Annotated[
+        int,
+        typer.Option(
+            "--jpeg-quality",
+            min=50,
+            max=100,
+            help="Keyframe JPEG quality (lower saves disk).",
+        ),
+    ] = keyframes.KEYFRAME_QUALITY,
 ) -> None:
     """Detect the shots in every video (and optionally save keyframes)."""
     media_dir = media_dir or config.RAW_DIR
@@ -389,7 +406,14 @@ def shots_cmd(
             multi.append(key)
         if save_keyframes:
             keys = keyframes.extract_keyframes(
-                path, found, fps, cid, config.KEYFRAMES_DIR, config.THUMBS_DIR
+                path,
+                found,
+                fps,
+                cid,
+                config.KEYFRAMES_DIR,
+                config.THUMBS_DIR,
+                short_side=keyframe_size,
+                jpeg_quality=jpeg_quality,
             )
             n_keys += len(keys)
             note = (note + f"  [{len(keys)} keyframes]").strip()
@@ -443,6 +467,24 @@ def ingest_cmd(
             "--keyframe-every", help="One keyframe per this many seconds of shot."
         ),
     ] = 10.0,
+    keyframe_size: Annotated[
+        int,
+        typer.Option(
+            "--keyframe-size",
+            min=224,
+            max=4096,
+            help="Keyframe short edge in pixels (smaller saves disk; 224 is CLIP's input).",
+        ),
+    ] = keyframes.KEYFRAME_SHORT_SIDE,
+    jpeg_quality: Annotated[
+        int,
+        typer.Option(
+            "--jpeg-quality",
+            min=50,
+            max=100,
+            help="Keyframe JPEG quality (lower saves disk).",
+        ),
+    ] = keyframes.KEYFRAME_QUALITY,
     force: Annotated[
         bool, typer.Option("--force", help="Re-process every clip.")
     ] = False,
@@ -459,6 +501,8 @@ def ingest_cmd(
             adaptive_threshold=threshold, min_shot_s=min_shot, detect_fades=detect_fades
         ),
         keyframe_every_s=every,
+        keyframe_short_side=keyframe_size,
+        keyframe_quality=jpeg_quality,
     )
 
     keys = [media.media_key(p, media_dir) for p in media.find_videos(media_dir)]

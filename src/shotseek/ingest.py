@@ -40,6 +40,8 @@ RECORD_VERSION = 1  # bump when the record layout or processing logic changes
 class IngestSettings:
     detection: ShotSettings = field(default_factory=ShotSettings)
     keyframe_every_s: float = 10.0
+    keyframe_short_side: int = keyframes.KEYFRAME_SHORT_SIDE
+    keyframe_quality: int = keyframes.KEYFRAME_QUALITY
 
     def settings_id(self) -> str:
         """Short hash of every setting that affects the results."""
@@ -108,6 +110,8 @@ def process_clip(
         cache_dir / "keyframes",
         cache_dir / "thumbs",
         every_s=settings.keyframe_every_s,
+        short_side=settings.keyframe_short_side,
+        jpeg_quality=settings.keyframe_quality,
     )
     return {
         "record_version": RECORD_VERSION,

@@ -56,11 +56,22 @@ def sharpness(frame_bgr) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _resize_max(frame_bgr, max_side: int):
+# Keyframe size is set by the SHORT edge, the side models resize to (CLIP: 224,
+# larger SigLIP variants: 384+), so every aspect ratio gets the same model detail.
+# Keyframes are a cache: the source video and exact frame numbers are kept, so a
+# larger size later only means re-running ingest. JPEG accepts any width/height;
+# if keyframes are ever written as video (4:2:0), round both sides to even numbers.
+KEYFRAME_SHORT_SIDE = 480
+KEYFRAME_QUALITY = 85
+THUMB_WIDTH = 320
+
+
+def _resize_short(frame_bgr, short_side: int):
+    """Scale so the shorter edge is `short_side`; never enlarge."""
     import cv2
 
     h, w = frame_bgr.shape[:2]
-    scale = max_side / max(h, w)
+    scale = short_side / min(h, w)
     if scale >= 1:
         return frame_bgr
     return cv2.resize(
@@ -77,9 +88,9 @@ def extract_keyframes(
     thumbs_dir: Path,
     every_s: float = 10.0,
     search_s: float = 0.2,
-    max_side: int = 960,
-    thumb_width: int = 320,
-    jpeg_quality: int = 90,
+    short_side: int = KEYFRAME_SHORT_SIDE,
+    jpeg_quality: int = KEYFRAME_QUALITY,
+    thumb_width: int = THUMB_WIDTH,
 ) -> list[Keyframe]:
     """Pick, save and return the keyframes of one video's shots."""
     import cv2
@@ -118,7 +129,7 @@ def extract_keyframes(
                     continue
                 score, frame_no, frame = best
                 name = f"s{shot.index:04d}_k{k:02d}.jpg"
-                big = _resize_max(frame, max_side)
+                big = _resize_short(frame, short_side)
                 h, w = big.shape[:2]
                 tw = min(thumb_width, w)
                 thumb = cv2.resize(

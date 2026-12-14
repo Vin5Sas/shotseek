@@ -196,3 +196,40 @@ def test_awkward_file_names_work(tmp_path):
         assert shot.frames == 25
     keys = sorted(media.media_key(p, tmp_path) for p in found)
     assert "Day 3 (final)/\u00e9migr\u00e9.MP4" in keys
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    ("size", "expected"), [("640x360", (240, 427)), ("360x640", (427, 240))]
+)
+def test_keyframe_short_edge_sizing(tmp_path, size, expected):
+    """The short edge is set, the long one follows, in both orientations; never enlarged."""
+    import cv2
+
+    video = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size={size}:rate=25",
+            "-t",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        check=True,
+    )
+    found, fps = shots.detect_shots(video)
+    keys = keyframes.extract_keyframes(
+        video, found, fps, "c", tmp_path / "kf", tmp_path / "th", short_side=240
+    )
+    assert cv2.imread(str(keys[0].path)).shape[:2] == expected  # (height, width)
+    big = keyframes.extract_keyframes(
+        video, found, fps, "d", tmp_path / "kf", tmp_path / "th", short_side=4096
+    )
+    assert min(cv2.imread(str(big[0].path)).shape[:2]) == 360  # source size kept

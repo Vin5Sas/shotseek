@@ -8,7 +8,6 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "faiss-cpu>=1.16.0",
     "gradio>=6.32.0",
     "numpy>=2.5.5",
     "open-clip-torch>=4.2.2",
