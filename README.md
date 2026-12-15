@@ -1,5 +1,7 @@
 # shotseek
 
+[![CI](https://github.com/Vin5Sas/shotseek/actions/workflows/ci.yml/badge.svg)](https://github.com/Vin5Sas/shotseek/actions/workflows/ci.yml)
+
 Semantic search over video footage: describe a shot in plain words ("a bonfire at night",
 "a snowy forest") and find the matching shots in a folder of clips, with file names and
 timecodes.
@@ -33,7 +35,7 @@ Requirements: [uv](https://docs.astral.sh/uv/), FFmpeg (`brew install ffmpeg` on
 CLIP ViT-B/32 weights (see [Models](#models)).
 
 ```bash
-git clone <repo-url> shotseek && cd shotseek
+git clone https://github.com/Vin5Sas/shotseek.git && cd shotseek
 uv sync                                          # creates .venv with the locked dependencies
 uv run shotseek doctor                           # checks Python, packages, device, ffmpeg, paths
 uv run shotseek ingest --media /path/to/clips    # shots, keyframes and tables
