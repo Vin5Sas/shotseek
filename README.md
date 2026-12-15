@@ -162,3 +162,7 @@ See [CHANGELOG.md](CHANGELOG.md) for progress by milestone.
 - [ ] M5 Gradio UI and search across collections
 - [ ] M6 evaluation: Recall@K / mAP across CLIP and SigLIP models
 - [ ] M7 release: demo, docs, Colab notebook
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The demo footage keeps its own licences (see Data and licences).

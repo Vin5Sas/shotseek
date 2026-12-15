@@ -1,7 +1,9 @@
 [project]
 name = "shotseek"
 version = "0.1.0"
-description = "Add your description here"
+description = "Semantic search over video footage: find shots by describing them in plain words"
+license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
 authors = [
     { name = "Vin5Sas", email = "16633649+Vin5Sas@users.noreply.github.com" }
