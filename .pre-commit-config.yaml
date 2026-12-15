@@ -1,6 +1,6 @@
-# Checks that run automatically on `git commit` (installed with `uv run pre-commit install`).
-# All hooks are "local": they run the tools already in this project's uv environment,
-# so their versions come from uv.lock and nothing extra is downloaded.
+# Checks that run automatically on `git commit` (installed with `uv run pre-commit install`)
+# and in CI on every push. All hooks are "local": they use tools already in this project's
+# uv environment or pre-commit's built-in hook types, so nothing extra is downloaded.
 repos:
   - repo: local
     hooks:
@@ -19,3 +19,13 @@ repos:
         entry: uv run nbstripout
         language: system
         types: [jupyter]
+      - id: no-absolute-home-paths
+        name: no personal paths (/Users/..., /home/..., C:\Users\...)
+        language: pygrep
+        entry: '(/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\'
+        exclude: '^\.pre-commit-config\.yaml$'
+      - id: no-media-or-model-files
+        name: no media, model weights or generated data
+        language: fail
+        entry: 'these belong outside git (see .gitignore): videos, images, weights, matrices, databases'
+        files: '\.(mp4|mov|m4v|mkv|mxf|avi|webm|jpg|jpeg|png|gif|safetensors|pt|pth|bin|ckpt|npy|npz|db)$'
