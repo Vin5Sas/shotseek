@@ -1,4 +1,5 @@
 # Runs on every push to main and on every pull request.
+# lint: repository checks, once. tests: the test suite on Linux, macOS and Windows.
 name: CI
 
 on:
@@ -7,28 +8,47 @@ on:
   pull_request:
 
 permissions:
-  contents: read          # the job only reads the repo; it can't push or change anything
+  contents: read          # the jobs only read the repo; they can't push or change anything
+
+env:
+  HF_HUB_OFFLINE: "1"     # same rule as on your Mac: no surprise model downloads
 
 jobs:
-  checks:
+  lint:
     runs-on: ubuntu-latest
-    env:
-      HF_HUB_OFFLINE: "1" # same rule as on your Mac: no surprise model downloads
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install the project exactly as locked
+        run: uv sync --locked
+      - name: Pre-commit checks (ruff, nbstripout, path and media guards)
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  tests:
+    strategy:
+      fail-fast: false    # one OS failing doesn't cancel the others
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libgl1
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
 
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true  # keep downloaded packages between runs
-
+          enable-cache: true
       - name: Install the project exactly as locked
         run: uv sync --locked
-
-      - name: Pre-commit checks (ruff check, ruff format, nbstripout)
-        run: uv run pre-commit run --all-files --show-diff-on-failure
-
-      - name: Tests
-        run: uv run pytest -q
+      - name: Tests (-rs lists each skipped test and why)
+        run: uv run pytest -q -rs
