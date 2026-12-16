@@ -36,7 +36,11 @@ DB_NAME = "shotseek.db"
 SCHEMA_VERSION = 1
 CHUNK_BYTES = 32 * 1024 * 1024  # float32 working memory per search chunk
 MATRIX_DTYPES = {"float32": (np.float32, "f32"), "float16": (np.float16, "f16")}
-BUILD_BATCH = 8192  # rows read from SQLite at a time while building a matrix
+BUILD_BATCH = 8192
+NEGATIVE_MODES = (
+    "excess",
+    "whole",
+)  # rows read from SQLite at a time while building a matrix
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -309,6 +313,25 @@ def model_info(conn: sqlite3.Connection, model: str) -> sqlite3.Row:
     return row
 
 
+def shot_vectors(
+    conn: sqlite3.Connection, model: str, path: str, shot_index: int | None = None
+) -> np.ndarray:
+    """Stored vectors of one clip's keyframes (one shot, or all shots), N x dim."""
+    sql = (
+        "SELECT e.vector FROM embeddings e JOIN keyframes k ON k.id = e.keyframe_id "
+        "JOIN clips c USING (clip_id) WHERE e.model = ? AND c.path = ?"
+    )
+    args: list = [model, path]
+    if shot_index is not None:
+        sql += " AND k.shot_index = ?"
+        args.append(shot_index)
+    rows = conn.execute(sql, args).fetchall()
+    dim = model_info(conn, model)["dim"]
+    return np.frombuffer(b"".join(r[0] for r in rows), dtype=np.float32).reshape(
+        -1, dim
+    )
+
+
 # --- search matrix ---------------------------------------------------------------------------
 
 
@@ -324,6 +347,7 @@ class VectorIndex(Protocol):
         k: int,
         negatives: np.ndarray | None = None,
         negative_weight: float = 0.0,
+        negative_mode: str = "whole",
     ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -348,6 +372,7 @@ class MatrixIndex:
         k: int,
         negatives: np.ndarray | None = None,
         negative_weight: float = 0.0,
+        negative_mode: str = "whole",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Top-k (scores, keyframe IDs), best first.
 
@@ -360,7 +385,8 @@ class MatrixIndex:
         the median is that typical level for this collection. Shots at or below it
         lose nothing; only shots that clearly show the excluded thing are pushed
         down. The strongest exclusion counts, not their sum, so a long exclude list
-        cannot drown out the description.
+        cannot drown out the description. negative_mode="whole" subtracts the full
+        similarity instead (no median); kept for comparison by `evaluate`.
 
         The matrix is read in chunks, each multiplied by all query vectors at once
         (one matrix x matrix product; float16 is converted to float32 first).
@@ -381,7 +407,7 @@ class MatrixIndex:
         q = np.concatenate(terms)
         q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
         if use_negatives:
-            return self._search_with_negatives(q, k, negative_weight)
+            return self._search_with_negatives(q, k, negative_weight, negative_mode)
         best_scores = np.empty(0, np.float32)
         best_rows = np.empty(0, np.int64)
         for start, block in self._chunks():
@@ -398,13 +424,18 @@ class MatrixIndex:
                 best_scores, best_rows = best_scores[keep], best_rows[keep]
         return self._ranked(best_scores, best_rows)
 
-    def _search_with_negatives(self, q: np.ndarray, k: int, weight: float):
+    def _search_with_negatives(self, q: np.ndarray, k: int, weight: float, mode: str):
+        if mode not in NEGATIVE_MODES:
+            raise StoreError(f"unknown negative mode '{mode}'")
         sims = np.empty((self.size, len(q)), dtype=np.float32)
         for start, block in self._chunks():
             sims[start : start + len(block)] = block @ q.T
-        baseline = np.median(sims[:, 1:], axis=0)  # typical similarity per exclusion
-        excess = np.maximum(sims[:, 1:] - baseline, 0.0).max(axis=1)
-        scores = sims[:, 0] - weight * excess
+        if mode == "excess":
+            baseline = np.median(sims[:, 1:], axis=0)  # typical level per exclusion
+            penalty = np.maximum(sims[:, 1:] - baseline, 0.0).max(axis=1)
+        else:
+            penalty = sims[:, 1:].max(axis=1)
+        scores = sims[:, 0] - weight * penalty
         top = np.argpartition(scores, -k)[-k:] if k < len(scores) else np.arange(k)
         return self._ranked(scores[top], top)
 
@@ -529,6 +560,7 @@ def search(
     fetch_factor: int = 5,
     negatives: np.ndarray | None = None,
     negative_weight: float = 0.0,
+    negative_mode: str = "whole",
 ) -> list[dict]:
     """Best shots for one query vector. Each shot appears once, with its best keyframe.
 
@@ -540,7 +572,7 @@ def search(
     """
     k = top_shots * fetch_factor
     while True:
-        scores, ids = index.search(query, k, negatives, negative_weight)
+        scores, ids = index.search(query, k, negatives, negative_weight, negative_mode)
         rows = _result_rows(conn, [int(i) for i in ids])
         best: dict[tuple[str, int], dict] = {}
         for score, kid in zip(scores, ids, strict=True):

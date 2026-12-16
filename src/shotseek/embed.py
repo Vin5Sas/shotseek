@@ -221,13 +221,13 @@ class ClipEmbedder:
         tensors, owners, ok = [], [], []
         for i, path in enumerate(paths):
             try:
-                with Image.open(path) as im:
-                    views = self._views(im.convert("RGB"))
-                    tensors += [self.preprocess(v) for v in views]
-                owners += [len(ok)] * len(views)
-                ok.append(i)
-            except OSError as exc:
-                log.warning("skipping unreadable image %s: %s", path, exc)
+                views = self._views(load_image(path))
+            except (OSError, EmbedError, Image.DecompressionBombError) as exc:
+                log.warning("skipping image %s: %s", path, exc)
+                continue
+            tensors += [self.preprocess(v) for v in views]
+            owners += [len(ok)] * len(views)
+            ok.append(i)
         if not tensors:
             return np.empty((0, self.spec.dim), np.float32), []
         batch = self._torch.stack(tensors).to(self.device)
@@ -239,6 +239,42 @@ class ClipEmbedder:
         tokens = self.tokenizer(list(texts)).to(self.device)
         with self._torch.inference_mode():
             return self._finish(self.model.encode_text(tokens))
+
+
+# Query images can be anything a user drops in: an 8K still, a phone photo stored
+# sideways with an orientation tag, a huge PNG. The model only ever sees 224 px, so
+# every image is shrunk on load to the keyframe size; the original is never kept.
+LOAD_SHORT_SIDE = 480
+MAX_PIXELS = 100_000_000  # refuse anything larger (e.g. 12000 x 8400) before decoding
+
+
+def load_image(path: Path, short_side: int = LOAD_SHORT_SIDE):
+    """Open an image safely as RGB, upright, with its short edge at most short_side.
+
+    - The size is checked from the file header, before any pixels are decoded, so a
+      giant or malicious file ("decompression bomb") is refused cheaply.
+    - JPEGs are decoded directly at a reduced scale (draft), which makes even 8K
+      photos fast and light on memory.
+    - EXIF orientation is applied, so phone photos are upright.
+    """
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as im:
+        width, height = im.size
+        if width * height > MAX_PIXELS:
+            raise EmbedError(
+                f"{Path(path).name}: {width}x{height} is too large "
+                f"(limit {MAX_PIXELS // 1_000_000} megapixels)"
+            )
+        scale = short_side / min(width, height)
+        if scale < 1 and im.format == "JPEG":
+            im.draft("RGB", (round(width * scale), round(height * scale)))
+        image = ImageOps.exif_transpose(im).convert("RGB")
+    scale = short_side / min(image.size)
+    if scale < 1:
+        size = (round(image.width * scale), round(image.height * scale))
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return image
 
 
 def average_views(views: np.ndarray, owners: list[int], n: int) -> np.ndarray:

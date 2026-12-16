@@ -636,6 +636,14 @@ def _search_model(conn, collection: str, model: str | None, crop: str | None) ->
     )
 
 
+def _is_liked(hit: dict, likes: list[tuple[str, int | None]]) -> bool:
+    """A result that is one of the --like examples itself (it would rank first)."""
+    return any(
+        hit["path"] == path and shot in (None, hit["shot_index"])
+        for path, shot in likes
+    )
+
+
 @app.command(name="search")
 def search_cmd(
     text: Annotated[
@@ -643,7 +651,7 @@ def search_cmd(
         typer.Argument(
             help='What to look for, in plain words. "-word" or -"a phrase" excludes.'
         ),
-    ],
+    ] = "",
     collection: Annotated[str, _COLLECTION] = "raw",
     model: Annotated[str | None, _MODEL] = None,
     weights: Annotated[Path | None, _WEIGHTS] = None,
@@ -662,11 +670,24 @@ def search_cmd(
             "--not-weight", min=0.0, max=2.0, help="How strongly exclusions count."
         ),
     ] = query.DEFAULT_NEGATIVE_WEIGHT,
+    images: Annotated[
+        list[Path] | None,
+        typer.Option("--image", help="Find shots like this picture (repeatable)."),
+    ] = None,
+    likes: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--like", help="Find shots like a result: clip.mp4 or clip.mp4@SHOT."
+        ),
+    ] = None,
+    not_mode: Annotated[
+        str, typer.Option("--not-mode", hidden=True)
+    ] = query.DEFAULT_NEGATIVE_MODE,
     crop: Annotated[str | None, _CROP] = None,
     no_templates: Annotated[bool, _NO_TEMPLATES] = False,
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
-    """Find the shots that best match a text description."""
+    """Find shots by description, example images and/or similar results."""
     try:
         if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
             raise store.StoreError(
@@ -680,22 +701,50 @@ def search_cmd(
             conn, index_dir, variant, "float16" if compact else "float32"
         )
         parsed = query.parse_query(text, exclude or [])
-        if not parsed.describe:
-            raise store.StoreError("nothing to describe: add words to look for")
-        typer.echo(parsed.summary())
-        embedder = embed.load_embedder(model, weights, crop=crop)
+        images, likes = images or [], [query.parse_like(v) for v in likes or []]
+        if not (parsed.describe or images or likes):
+            raise store.StoreError(
+                "nothing to search for: add words, --image or --like"
+            )
+        summary = parsed.summary()
+        if images or likes:
+            summary += f" | like: {len(images)} image(s), {len(likes)} result(s)"
+        typer.echo(summary)
         t0 = time.perf_counter()
+        parts = []
+        for path, shot in likes:  # stored vectors: no model needed
+            stored = store.shot_vectors(conn, variant, path, shot)
+            if not len(stored):
+                raise store.StoreError(f"--like {path}: no such clip or shot indexed")
+            parts.append(query.combine(stored))
+        embedder = None
+        if parsed.describe or images or parsed.exclude:
+            embedder = embed.load_embedder(model, weights, crop=crop)
+            t0 = time.perf_counter()
         templates = not no_templates
-        wanted = query.embed_texts(embedder, [parsed.describe], templates)[0]
-        unwanted = query.embed_texts(embedder, parsed.exclude, templates)
+        if parsed.describe:
+            parts.append(query.embed_texts(embedder, [parsed.describe], templates)[0])
+        if images:
+            vectors, ok = embedder.encode_images(images)
+            failed = [str(p) for i, p in enumerate(images) if i not in ok]
+            if failed:
+                raise embed.EmbedError(f"could not use image(s): {', '.join(failed)}")
+            parts += list(vectors)
+        unwanted = (
+            query.embed_texts(embedder, parsed.exclude, templates)
+            if parsed.exclude
+            else None
+        )
         hits = store.search(
             conn,
             index,
-            wanted,
-            top_shots=top,
+            query.combine(parts),
+            top_shots=top + len(likes) * 50,  # room for the liked shots we drop
             negatives=unwanted,
             negative_weight=not_weight,
+            negative_mode=not_mode,
         )
+        hits = [h for h in hits if not _is_liked(h, likes)][:top]
         elapsed_ms = (time.perf_counter() - t0) * 1000
     except (store.StoreError, embed.EmbedError) as exc:
         log.error("%s", exc)
@@ -737,6 +786,19 @@ def evaluate_cmd(
         str, typer.Option("--file-column", help="Column naming the right clip.")
     ] = "filename",
     no_templates: Annotated[bool, _NO_TEMPLATES] = False,
+    exclusions: Annotated[
+        bool,
+        typer.Option(
+            "--exclusions",
+            help='Score "A, not B" queries built from a tags column (mAP).',
+        ),
+    ] = False,
+    tags_column: Annotated[
+        str, typer.Option("--tags-column", help="Column with tags for --exclusions.")
+    ] = "subjects",
+    tags_separator: Annotated[
+        str, typer.Option("--tags-separator", help="Separator inside the tags column.")
+    ] = ";",
     misses: Annotated[
         bool, typer.Option("--misses", help="List queries not ranked first.")
     ] = False,
@@ -748,10 +810,25 @@ def evaluate_cmd(
                 f"no index for collection '{collection}'; run 'shotseek index' first"
             )
         conn, index_dir = _open_db(collection)
+        known = {r[0] for r in conn.execute("SELECT path FROM clips")}
+        if exclusions:
+            _evaluate_exclusions(
+                conn,
+                index_dir,
+                collection,
+                models,
+                crops,
+                known,
+                manifest_path or config.MANIFEST,
+                file_column,
+                tags_column,
+                tags_separator,
+                not no_templates,
+            )
+            return
         queries = evaluate.load_queries(
             manifest_path or config.MANIFEST, query_column, file_column
         )
-        known = {r[0] for r in conn.execute("SELECT path FROM clips")}
         usable = [q for q in queries if q[1] in known]
         if len(usable) < len(queries):
             typer.echo(
@@ -799,6 +876,58 @@ def evaluate_cmd(
                     shown = text if len(text) <= 60 else text[:57] + "..."
                     typer.echo(f"  rank {rank or '-':>3}  {target}  (first: {top})")
                     typer.echo(f'            "{shown}"')
+
+
+def _evaluate_exclusions(
+    conn,
+    index_dir,
+    collection,
+    models,
+    crops,
+    known,
+    manifest_path,
+    file_column,
+    tags_column,
+    separator,
+    templates,
+):
+    """Compare exclusion rules on "A, not B" queries built from manifest tags."""
+    tags = evaluate.load_tags(manifest_path, file_column, tags_column, separator)
+    tags = {p: t for p, t in tags.items() if p in known}
+    queries = evaluate.exclusion_queries(tags)
+    if not queries:
+        raise store.StoreError(f"no 'A, not B' pairs in column '{tags_column}'")
+    variants = [
+        v
+        for v in store.indexed_models(conn)
+        if (not models or embed.split_variant(v)[0] in models)
+        and (not crops or embed.split_variant(v)[1] in crops)
+    ]
+    words = sorted({q.include for q in queries} | {q.exclude for q in queries})
+    typer.echo(
+        f"{len(queries)} 'A, not B' queries from {len(words)} tags "
+        f"({len(tags)} clips in '{collection}')"
+    )
+    for model in sorted({embed.split_variant(v)[0] for v in variants}):
+        embedder = embed.load_embedder(model)
+        vectors = dict(
+            zip(words, query.embed_texts(embedder, words, templates), strict=True)
+        )
+        for variant in sorted(
+            v for v in variants if embed.split_variant(v)[0] == model
+        ):
+            index = store.open_index(conn, index_dir, variant)
+            results = evaluate.evaluate_exclusions(conn, index, queries, vectors)
+            typer.echo(f"\n{variant}")
+            typer.echo(
+                f"  {'rule':<8} {'weight':>6}  {'mAP':>6}  "
+                f"{'B in top-' + str(evaluate.LEAK_AT):>10}"
+            )
+            for r in results:
+                typer.echo(
+                    f"  {r.rule:<8} {r.weight:>6.1f}  {r.mean_ap:>6.3f}  "
+                    f"{r.mean_leak:>10.0%}"
+                )
 
 
 if __name__ == "__main__":

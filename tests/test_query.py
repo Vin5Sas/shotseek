@@ -106,11 +106,11 @@ def test_negatives_push_matching_shots_down():
     forest, snow = np.array([1.0, 0, 0]), np.array([[0, 1.0, 0]])
     _, plain = index.search(forest, 2)
     assert list(plain) == [10, 20]  # the snowy forest matches "forest" best
-    scores, steered = index.search(forest, 2, negatives=snow, negative_weight=1.0)
+    scores, steered = index.search(forest, 2, snow, 1.0, "excess")
     assert list(steered) == [20, 10]  # excluding snow puts the other forest first
     # snowy forest: 0.857 - 1.0 x (0.514 - median 0.257) = 0.600
     assert scores[1] == pytest.approx(0.857 - (0.514 - 0.257), abs=2e-3)
-    _, ignored = index.search(forest, 2, negatives=snow, negative_weight=0.0)
+    _, ignored = index.search(forest, 2, snow, 0.0, "excess")
     assert list(ignored) == [10, 20]  # weight 0: negatives have no effect
 
 
@@ -120,7 +120,7 @@ def test_only_similarity_above_the_typical_level_is_penalised():
     q, negs = rng.normal(size=16), rng.normal(size=(1, 16))
     index = store.MatrixIndex(vectors, np.arange(200))
     index.chunk_rows = 32  # many chunks
-    scores, ids = index.search(q, 200, negs, 1.0)
+    scores, ids = index.search(q, 200, negs, 1.0, "excess")
     expected = _reference(vectors, q, negs, 1.0)
     assert np.allclose(scores, expected[ids], atol=1e-5)
     plain = vectors @ (q / np.linalg.norm(q))
@@ -133,7 +133,9 @@ def test_strongest_negative_counts_not_the_sum():
     rng = np.random.default_rng(4)
     vectors = _unit(rng.normal(size=(50, 8))).astype(np.float32)
     q, negs = rng.normal(size=8), rng.normal(size=(3, 8))  # three exclusions
-    scores, ids = store.MatrixIndex(vectors, np.arange(50)).search(q, 50, negs, 1.0)
+    scores, ids = store.MatrixIndex(vectors, np.arange(50)).search(
+        q, 50, negs, 1.0, "excess"
+    )
     assert np.allclose(scores, _reference(vectors, q, negs, 1.0)[ids], atol=1e-5)
 
 

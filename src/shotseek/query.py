@@ -35,11 +35,17 @@ TEMPLATES = (
 _EXCLUDE = re.compile(r'(?:^|(?<=\s))-(?:"([^"]+)"|([^\W\d_]\S*))')
 _TRAILING = ".,;:!?"
 
-# How strongly exclusions push results down. Only the similarity ABOVE the
-# collection's typical level counts (see store.MatrixIndex.search), so a full weight
-# of 1.0 removes shots that clearly show the excluded thing without disturbing the
-# rest. On the demo set, 0.5 left a snow-covered forest first for "a forest -snow".
-DEFAULT_NEGATIVE_WEIGHT = 1.0
+# How exclusions are scored, chosen by `shotseek evaluate --exclusions` on the demo
+# set (175 "A, not B" queries from manifest tags, rule fixed before the run: best
+# mAP, ties within 0.01 broken by fewer excluded shots in the top 5):
+#   no exclusion   mAP 0.673 (B32) / 0.643 (L14), excluded thing in top 5: 20% / 22%
+#   whole, 0.5     mAP 0.710 / 0.720, 12% / 13%   <- chosen
+#   excess, 0.5    mAP 0.706 / 0.715, 13% / 14%
+#   either, 1.0+   lower mAP: strong penalties also push down right answers
+# "whole" subtracts the full similarity to the strongest exclusion; "excess" only
+# the part above the collection median. Both stay available (--not-mode, hidden).
+DEFAULT_NEGATIVE_WEIGHT = 0.5
+DEFAULT_NEGATIVE_MODE = "whole"
 
 # Templates help short queries ("bonfire") look like captions. Long descriptions
 # already read like captions, and the extra words use up part of CLIP's 77-token
@@ -106,3 +112,26 @@ def embed_texts(embedder, texts: Sequence[str], templates: bool = True) -> np.nd
     sums = np.zeros((len(texts), vectors.shape[1]), dtype=np.float32)
     np.add.at(sums, np.asarray(owners), vectors)
     return sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-12)
+
+
+def combine(vectors: Sequence[np.ndarray]) -> np.ndarray:
+    """One query vector from several parts (text, images, liked results).
+
+    Each part is a unit vector and gets an equal vote: their mean, rescaled to
+    length 1, points "between" them. An image query matches other images much
+    more strongly (0.6-0.9) than text does (about 0.3), so image parts tend to
+    dominate the ranking; add more words, or fewer images, to shift the balance.
+    """
+    parts = [np.asarray(v, dtype=np.float32).reshape(-1) for v in vectors]
+    if not parts:
+        raise ValueError("nothing to search for")
+    mean = np.mean([p / max(float(np.linalg.norm(p)), 1e-12) for p in parts], axis=0)
+    return mean / max(float(np.linalg.norm(mean)), 1e-12)
+
+
+def parse_like(value: str) -> tuple[str, int | None]:
+    """'clip.mp4@3' -> ('clip.mp4', 3); 'clip.mp4' -> ('clip.mp4', None): all shots."""
+    path, sep, shot = value.rpartition("@")
+    if sep and shot.isdigit() and path:
+        return path, int(shot)
+    return value, None
