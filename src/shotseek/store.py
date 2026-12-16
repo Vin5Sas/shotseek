@@ -318,7 +318,13 @@ class VectorIndex(Protocol):
     @property
     def size(self) -> int: ...
 
-    def search(self, query: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]: ...
+    def search(
+        self,
+        query: np.ndarray,
+        k: int,
+        negatives: np.ndarray | None = None,
+        negative_weight: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
 class MatrixIndex:
@@ -336,27 +342,50 @@ class MatrixIndex:
     def size(self) -> int:
         return len(self.ids)
 
-    def search(self, query: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    def search(
+        self,
+        query: np.ndarray,
+        k: int,
+        negatives: np.ndarray | None = None,
+        negative_weight: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Top-k (scores, keyframe IDs), best first.
 
-        The matrix is read in chunks; each chunk is multiplied by the query (float16
-        chunks are converted to float32 first), and only its k best rows survive
-        (argpartition finds them without sorting the whole chunk). Memory: about one
-        chunk, whatever the total size.
+        Without negatives: score = similarity to the query.
+
+        With negatives, only the EXCESS similarity to an exclusion is penalised:
+            excess_j = max(0, sim(exclusion j) - median of sim(exclusion j) over all)
+            score    = sim(query) - negative_weight x max_j excess_j
+        Every image is somewhat similar to any word (bright images to "snow", say);
+        the median is that typical level for this collection. Shots at or below it
+        lose nothing; only shots that clearly show the excluded thing are pushed
+        down. The strongest exclusion counts, not their sum, so a long exclude list
+        cannot drown out the description.
+
+        The matrix is read in chunks, each multiplied by all query vectors at once
+        (one matrix x matrix product; float16 is converted to float32 first).
+        Without negatives only each chunk's k best rows are kept (argpartition, no
+        full sort), so memory stays at about one chunk. With negatives, one score
+        per row and exclusion is kept until the medians are known (4 bytes each).
         """
         n = self.size
         k = min(k, n)
         if k <= 0:
             return np.empty(0, np.float32), np.empty(0, np.int64)
-        q = np.asarray(query, dtype=np.float32).reshape(-1)
-        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        terms = [np.asarray(query, dtype=np.float32).reshape(1, -1)]
+        use_negatives = negatives is not None and len(negatives) and negative_weight
+        if use_negatives:
+            terms.append(
+                np.asarray(negatives, dtype=np.float32).reshape(len(negatives), -1)
+            )
+        q = np.concatenate(terms)
+        q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+        if use_negatives:
+            return self._search_with_negatives(q, k, negative_weight)
         best_scores = np.empty(0, np.float32)
         best_rows = np.empty(0, np.int64)
-        for start in range(0, n, self.chunk_rows):
-            block = np.asarray(
-                self.vectors[start : start + self.chunk_rows], dtype=np.float32
-            )
-            scores = block @ q
+        for start, block in self._chunks():
+            scores = block @ q[0]
             if len(scores) > k:
                 top = np.argpartition(scores, -k)[-k:]
                 scores, rows = scores[top], top + start
@@ -367,10 +396,26 @@ class MatrixIndex:
             if len(best_scores) > k:
                 keep = np.argpartition(best_scores, -k)[-k:]
                 best_scores, best_rows = best_scores[keep], best_rows[keep]
-        order = np.argsort(-best_scores, kind="stable")
-        return best_scores[order], np.asarray(
-            self.ids[best_rows[order]], dtype=np.int64
-        )
+        return self._ranked(best_scores, best_rows)
+
+    def _search_with_negatives(self, q: np.ndarray, k: int, weight: float):
+        sims = np.empty((self.size, len(q)), dtype=np.float32)
+        for start, block in self._chunks():
+            sims[start : start + len(block)] = block @ q.T
+        baseline = np.median(sims[:, 1:], axis=0)  # typical similarity per exclusion
+        excess = np.maximum(sims[:, 1:] - baseline, 0.0).max(axis=1)
+        scores = sims[:, 0] - weight * excess
+        top = np.argpartition(scores, -k)[-k:] if k < len(scores) else np.arange(k)
+        return self._ranked(scores[top], top)
+
+    def _chunks(self):
+        for start in range(0, self.size, self.chunk_rows):
+            block = self.vectors[start : start + self.chunk_rows]
+            yield start, np.asarray(block, dtype=np.float32)
+
+    def _ranked(self, scores: np.ndarray, rows: np.ndarray):
+        order = np.argsort(-scores, kind="stable")
+        return scores[order], np.asarray(self.ids[rows[order]], dtype=np.int64)
 
 
 def _matrix_paths(
@@ -482,8 +527,12 @@ def search(
     query: np.ndarray,
     top_shots: int = 10,
     fetch_factor: int = 5,
+    negatives: np.ndarray | None = None,
+    negative_weight: float = 0.0,
 ) -> list[dict]:
     """Best shots for one query vector. Each shot appears once, with its best keyframe.
+
+    negatives / negative_weight: vectors to steer away from (see MatrixIndex.search).
 
     The index returns keyframes, and a long shot has several. So we ask for
     top_shots x fetch_factor keyframes, keep the best per shot, and ask for more only
@@ -491,7 +540,7 @@ def search(
     """
     k = top_shots * fetch_factor
     while True:
-        scores, ids = index.search(query, k)
+        scores, ids = index.search(query, k, negatives, negative_weight)
         rows = _result_rows(conn, [int(i) for i in ids])
         best: dict[tuple[str, int], dict] = {}
         for score, kid in zip(scores, ids, strict=True):

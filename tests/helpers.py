@@ -5,7 +5,7 @@ import zlib
 
 import numpy as np
 
-from shotseek import embed
+from shotseek import embed, query
 
 
 def _write(path, rows):
@@ -90,4 +90,13 @@ class FakeEmbedder:
         )
 
     def encode_text(self, texts):
-        return np.stack([self._vec(t) for t in texts])
+        return np.stack([self._vec(_untemplate(t)) for t in texts])
+
+
+def _untemplate(text: str) -> str:
+    """'a photo of beach.' -> 'beach', so every prompt template maps to one concept."""
+    for template in query.TEMPLATES[1:]:
+        prefix, suffix = template.split("{}")
+        if text.startswith(prefix) and text.endswith(suffix):
+            return text[len(prefix) : len(text) - len(suffix)]
+    return text

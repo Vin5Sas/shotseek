@@ -23,6 +23,7 @@ from shotseek import (
     manifest,
     media,
     probe,
+    query,
     shots,
     store,
     synth,
@@ -545,6 +546,10 @@ _CROP = typer.Option(
     "--crop",
     help=f"How keyframes are shown to the model: {', '.join(embed.CROPS)}.",
 )
+_NO_TEMPLATES = typer.Option(
+    "--no-templates",
+    help="Embed text as typed, without the caption-style prompt templates.",
+)
 _COMPACT = typer.Option(
     "--compact", help="float16 search matrix: half the disk and memory, a bit slower."
 )
@@ -633,14 +638,32 @@ def _search_model(conn, collection: str, model: str | None, crop: str | None) ->
 
 @app.command(name="search")
 def search_cmd(
-    query: Annotated[str, typer.Argument(help="What to look for, in plain words.")],
+    text: Annotated[
+        str,
+        typer.Argument(
+            help='What to look for, in plain words. "-word" or -"a phrase" excludes.'
+        ),
+    ],
     collection: Annotated[str, _COLLECTION] = "raw",
     model: Annotated[str | None, _MODEL] = None,
     weights: Annotated[Path | None, _WEIGHTS] = None,
     top: Annotated[
         int, typer.Option("--top", "-n", min=1, max=500, help="Shots to show.")
     ] = 10,
+    exclude: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--not", help="Things that must not appear (comma-separated, repeatable)."
+        ),
+    ] = None,
+    not_weight: Annotated[
+        float,
+        typer.Option(
+            "--not-weight", min=0.0, max=2.0, help="How strongly exclusions count."
+        ),
+    ] = query.DEFAULT_NEGATIVE_WEIGHT,
     crop: Annotated[str | None, _CROP] = None,
+    no_templates: Annotated[bool, _NO_TEMPLATES] = False,
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
     """Find the shots that best match a text description."""
@@ -656,10 +679,23 @@ def search_cmd(
         index = store.open_index(
             conn, index_dir, variant, "float16" if compact else "float32"
         )
+        parsed = query.parse_query(text, exclude or [])
+        if not parsed.describe:
+            raise store.StoreError("nothing to describe: add words to look for")
+        typer.echo(parsed.summary())
         embedder = embed.load_embedder(model, weights, crop=crop)
         t0 = time.perf_counter()
-        query_vector = embedder.encode_text([query])[0]
-        hits = store.search(conn, index, query_vector, top_shots=top)
+        templates = not no_templates
+        wanted = query.embed_texts(embedder, [parsed.describe], templates)[0]
+        unwanted = query.embed_texts(embedder, parsed.exclude, templates)
+        hits = store.search(
+            conn,
+            index,
+            wanted,
+            top_shots=top,
+            negatives=unwanted,
+            negative_weight=not_weight,
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000
     except (store.StoreError, embed.EmbedError) as exc:
         log.error("%s", exc)
@@ -700,6 +736,7 @@ def evaluate_cmd(
     file_column: Annotated[
         str, typer.Option("--file-column", help="Column naming the right clip.")
     ] = "filename",
+    no_templates: Annotated[bool, _NO_TEMPLATES] = False,
     misses: Annotated[
         bool, typer.Option("--misses", help="List queries not ranked first.")
     ] = False,
@@ -734,7 +771,9 @@ def evaluate_cmd(
         results = []
         for model in sorted({embed.split_variant(v)[0] for v in variants}):
             embedder = embed.load_embedder(model)
-            vectors = embedder.encode_text([q[0] for q in usable])
+            vectors = query.embed_texts(
+                embedder, [q[0] for q in usable], templates=not no_templates
+            )
             for variant in sorted(v for v in variants if v.startswith(model)):
                 if embed.split_variant(variant)[0] != model:
                     continue
