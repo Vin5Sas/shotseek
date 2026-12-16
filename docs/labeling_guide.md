@@ -1,7 +1,7 @@
 # Labeling guide
 
 How clips in `data/demo_manifest.csv` are described and labelled. These labels are
-the ground truth for evaluation (M6) and the filters stored in the index (M3/M4),
+the ground truth for evaluation (M7) and the filters stored in the index (M3/M4),
 so they must be consistent.
 
 ## Columns
@@ -26,11 +26,17 @@ so they must be consistent.
 
 | Column | Values |
 |---|---|
-| `time` | `day`, `twilight` (dawn or dusk, low sun or blue hour), `night` |
+| `time` | `day`, `twilight` (dawn or dusk, low sun or blue hour), `night`, `na` (no visible evidence) |
 | `location` | `int`, `ext` |
 | `shot_size` | `ecu` (extreme close-up / macro), `cu`, `ms`, `ws`, `ews` (extreme wide / aerial) |
 | `camera` | `static`, `handheld`, `pan`, `tilt`, `zoom`, `dolly`, `tracking`, `drone` |
 | `speed` | `rt` (real time), `slowmo`, `timelapse` |
+
+Time rules:
+
+- Label `day`, `twilight` or `night` only when the frame shows evidence: daylight or sky,
+  a window (also in reflections, e.g. catchlights in eyes), or a dark exterior behind glass.
+- `na`: no visible evidence of time of day (e.g. a studio macro shot or a windowless interior).
 
 Camera rules:
 

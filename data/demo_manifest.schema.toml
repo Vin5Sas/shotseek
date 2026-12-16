@@ -32,7 +32,7 @@ max_words = 60  # CLIP's text encoder reads about 77 tokens
 
 [columns.time]
 kind = "choice"
-values = ["day", "twilight", "night"]
+values = ["day", "twilight", "night", "na"]
 
 [columns.location]
 kind = "choice"
