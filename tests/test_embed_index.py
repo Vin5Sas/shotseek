@@ -5,11 +5,10 @@ The commands run with a fake embedder, so no model, torch or GPU is needed.
 
 import importlib.util
 import os
-import zlib
 
 import numpy as np
 import pytest
-from helpers import write_ingest_tables
+from helpers import FakeEmbedder, write_ingest_tables
 from typer.testing import CliRunner
 
 from shotseek import config, embed, keyframes
@@ -79,26 +78,6 @@ def test_jpeg_rewrite_creates_a_fresh_file(tmp_path):
 # --- index and search commands -------------------------------------------------------------
 
 
-class FakeEmbedder:
-    """Stands in for CLIP: an image of clip X and the text 'X' get the same vector."""
-
-    def __init__(self, name, weights=None):
-        self.spec = embed.get_spec(name)
-
-    def _vec(self, word: str) -> np.ndarray:
-        v = np.random.default_rng(zlib.crc32(word.encode())).normal(size=self.spec.dim)
-        return (v / np.linalg.norm(v)).astype(np.float32)
-
-    def encode_images(self, paths):
-        # keyframes/<clip_id>/... -> the clip_id is the "content" of the image
-        return np.stack([self._vec(p.parent.name) for p in paths]), list(
-            range(len(paths))
-        )
-
-    def encode_text(self, texts):
-        return np.stack([self._vec(t) for t in texts])
-
-
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "INGEST_DIR", tmp_path / "ingest")
@@ -114,7 +93,7 @@ def project(tmp_path, monkeypatch):
 def test_index_then_search(project):
     first = runner.invoke(app, ["index"])
     assert first.exit_code == 0, first.output
-    assert "7 to embed with clip-b32" in first.output
+    assert "7 to embed with clip-b32+multicrop" in first.output
     assert "index ready: 7 vectors (float32)" in first.output
 
     again = runner.invoke(app, ["index"])  # incremental: nothing new to embed

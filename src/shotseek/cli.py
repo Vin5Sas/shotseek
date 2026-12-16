@@ -17,6 +17,7 @@ from shotseek import (
     __version__,
     config,
     embed,
+    evaluate,
     ingest,
     keyframes,
     manifest,
@@ -540,6 +541,10 @@ _MODEL = typer.Option(
 _WEIGHTS = typer.Option(
     "--weights", help="Use this .safetensors file instead of looking it up."
 )
+_CROP = typer.Option(
+    "--crop",
+    help=f"How keyframes are shown to the model: {', '.join(embed.CROPS)}.",
+)
 _COMPACT = typer.Option(
     "--compact", help="float16 search matrix: half the disk and memory, a bit slower."
 )
@@ -558,6 +563,7 @@ def index_cmd(
     batch: Annotated[
         int, typer.Option("--batch", min=1, max=512, help="Images per model call.")
     ] = 32,
+    crop: Annotated[str, _CROP] = embed.DEFAULT_CROP,
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
     """Embed a collection's keyframes and build its search index. Incremental."""
@@ -565,29 +571,30 @@ def index_cmd(
     model = model or config.MODEL or embed.DEFAULT_MODEL
     try:
         spec = embed.get_spec(model)
+        variant = embed.variant_name(model, crop)
         conn, index_dir = _open_db(collection)
         report = store.sync_tables(conn, config.INGEST_DIR / collection)
-        store.register_model(conn, model, spec.arch, spec.tag, spec.dim)
-        todo = store.keyframes_without_vectors(conn, model)
+        store.register_model(conn, variant, spec.arch, spec.tag, spec.dim)
+        todo = store.keyframes_without_vectors(conn, variant)
         typer.echo(
             f"collection '{collection}': {report.clips} clips; keyframes "
             f"+{report.keyframes_added} -{report.keyframes_removed}; "
-            f"{len(todo)} to embed with {model}"
+            f"{len(todo)} to embed with {variant}"
         )
         if todo:
-            embedder = embed.load_embedder(model, weights)
+            embedder = embed.load_embedder(model, weights, crop=crop)
             done = 0
             for start in range(0, len(todo), batch):
                 part = todo[start : start + batch]
                 paths = [config.CACHE_DIR / r["keyframe"] for r in part]
                 vectors, ok = embedder.encode_images(paths)
-                store.add_vectors(conn, model, [part[i]["id"] for i in ok], vectors)
+                store.add_vectors(conn, variant, [part[i]["id"] for i in ok], vectors)
                 done += len(ok)
                 typer.echo(f"  embedded {done}/{len(todo)}", nl=False)
                 typer.echo("\r", nl=False)
             typer.echo(f"  embedded {done}/{len(todo)}")
         index = store.open_index(
-            conn, index_dir, model, "float16" if compact else "float32"
+            conn, index_dir, variant, "float16" if compact else "float32"
         )
     except (store.StoreError, embed.EmbedError) as exc:
         log.error("%s", exc)
@@ -598,20 +605,29 @@ def index_cmd(
     )
 
 
-def _search_model(conn, collection: str, model: str | None) -> str:
-    """--model, else $SHOTSEEK_MODEL, else the only model the collection was indexed with."""
+def _search_model(conn, collection: str, model: str | None, crop: str | None) -> str:
+    """The stored variant to search.
+
+    --model (or $SHOTSEEK_MODEL) with --crop, defaulting to the default crop.
+    Without a model: the indexed variants, narrowed to --crop if given, else to the
+    default crop when any exist; exactly one left is used, several ask for --model.
+    """
     if model or config.MODEL:
-        return model or config.MODEL
+        return embed.variant_name(model or config.MODEL, crop or embed.DEFAULT_CROP)
     indexed = store.indexed_models(conn)
+    wanted = crop or embed.DEFAULT_CROP
+    preferred = [v for v in indexed if embed.split_variant(v)[1] == wanted]
+    if crop or preferred:
+        indexed = preferred
     if len(indexed) == 1:
         return indexed[0]
     if not indexed:
         raise store.StoreError(
-            f"collection '{collection}' has no vectors yet; run 'shotseek index'"
+            f"collection '{collection}' has no matching vectors; run 'shotseek index'"
         )
     raise store.StoreError(
         f"collection '{collection}' is indexed with several models "
-        f"({', '.join(indexed)}); choose one with --model"
+        f"({', '.join(indexed)}); choose with --model (and --crop)"
     )
 
 
@@ -624,6 +640,7 @@ def search_cmd(
     top: Annotated[
         int, typer.Option("--top", "-n", min=1, max=500, help="Shots to show.")
     ] = 10,
+    crop: Annotated[str | None, _CROP] = None,
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
     """Find the shots that best match a text description."""
@@ -633,12 +650,13 @@ def search_cmd(
                 f"no index for collection '{collection}'; run 'shotseek index' first"
             )
         conn, index_dir = _open_db(collection)
-        model = _search_model(conn, collection, model)
-        store.model_info(conn, model)  # fails early if this model was never indexed
+        variant = _search_model(conn, collection, model, crop)
+        model, crop = embed.split_variant(variant)
+        store.model_info(conn, variant)  # fails early if never indexed
         index = store.open_index(
-            conn, index_dir, model, "float16" if compact else "float32"
+            conn, index_dir, variant, "float16" if compact else "float32"
         )
-        embedder = embed.load_embedder(model, weights)
+        embedder = embed.load_embedder(model, weights, crop=crop)
         t0 = time.perf_counter()
         query_vector = embedder.encode_text([query])[0]
         hits = store.search(conn, index, query_vector, top_shots=top)
@@ -658,6 +676,90 @@ def search_cmd(
     typer.echo(
         f"\n{len(hits)} shots from {index.size} keyframes in {elapsed_ms:.0f} ms"
     )
+
+
+@app.command(name="evaluate")
+def evaluate_cmd(
+    collection: Annotated[str, _COLLECTION] = "raw",
+    models: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--model", help="Model(s) to evaluate (repeatable). Default: all."
+        ),
+    ] = None,
+    crops: Annotated[
+        list[str] | None,
+        typer.Option("--crop", help="Crop method(s) to evaluate (repeatable)."),
+    ] = None,
+    manifest_path: Annotated[
+        Path | None, typer.Option("--manifest", help="CSV with queries and files.")
+    ] = None,
+    query_column: Annotated[
+        str, typer.Option("--query-column", help="Column holding the query text.")
+    ] = "description",
+    file_column: Annotated[
+        str, typer.Option("--file-column", help="Column naming the right clip.")
+    ] = "filename",
+    misses: Annotated[
+        bool, typer.Option("--misses", help="List queries not ranked first.")
+    ] = False,
+) -> None:
+    """Measure how well descriptions find their clips (Recall@K, MRR) per variant."""
+    try:
+        if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
+            raise store.StoreError(
+                f"no index for collection '{collection}'; run 'shotseek index' first"
+            )
+        conn, index_dir = _open_db(collection)
+        queries = evaluate.load_queries(
+            manifest_path or config.MANIFEST, query_column, file_column
+        )
+        known = {r[0] for r in conn.execute("SELECT path FROM clips")}
+        usable = [q for q in queries if q[1] in known]
+        if len(usable) < len(queries):
+            typer.echo(
+                f"{len(queries) - len(usable)} queries skipped: clip not in "
+                f"collection '{collection}'"
+            )
+        if not usable:
+            raise store.StoreError("no usable queries")
+        variants = [
+            v
+            for v in store.indexed_models(conn)
+            if (not models or embed.split_variant(v)[0] in models)
+            and (not crops or embed.split_variant(v)[1] in crops)
+        ]
+        if not variants:
+            raise store.StoreError("no indexed variant matches --model/--crop")
+        results = []
+        for model in sorted({embed.split_variant(v)[0] for v in variants}):
+            embedder = embed.load_embedder(model)
+            vectors = embedder.encode_text([q[0] for q in usable])
+            for variant in sorted(v for v in variants if v.startswith(model)):
+                if embed.split_variant(variant)[0] != model:
+                    continue
+                index = store.open_index(conn, index_dir, variant)
+                results.append(evaluate.evaluate(conn, index, variant, usable, vectors))
+    except (store.StoreError, embed.EmbedError, ValueError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+
+    width = max(len(r.variant) for r in results)
+    header = "".join(f"  R@{k:<4}" for k in evaluate.RECALL_AT)
+    typer.echo(f"\n{'variant':<{width}}  queries{header}  MRR")
+    for r in results:
+        recalls = "".join(f"  {r.recall(k):<6.2f}" for k in evaluate.RECALL_AT)
+        typer.echo(f"{r.variant:<{width}}  {len(r.ranks):>7}{recalls}  {r.mrr:.3f}")
+    if misses:
+        for r in results:
+            typer.echo(f"\n{r.variant}: queries not ranked first")
+            for text, target, rank, top in zip(
+                r.queries, r.targets, r.ranks, r.top_hits, strict=True
+            ):
+                if rank != 1:
+                    shown = text if len(text) <= 60 else text[:57] + "..."
+                    typer.echo(f"  rank {rank or '-':>3}  {target}  (first: {top})")
+                    typer.echo(f'            "{shown}"')
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ so downloading stays the user's decision. Only .safetensors files are accepted: 
 pickle-based .bin/.pt files, they hold plain numbers and cannot run code when loaded.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +108,62 @@ def find_weights(spec: ModelSpec, weights: Path | None = None) -> Path:
     return path
 
 
+# --- how a keyframe is shown to the model ------------------------------------------------
+#
+# CLIP sees a 224x224 square. Its standard preprocessing ("center") shrinks the short
+# edge to 224 and cuts the middle square, so a 16:9 frame loses about a fifth on each
+# side. "pad" puts the whole frame on a square of neutral colour first (all of it seen,
+# at lower detail). "multicrop" embeds overlapping squares across the frame and
+# averages their vectors (all of it seen, full detail, one vector per keyframe).
+
+CROPS = ("center", "pad", "multicrop")
+# multicrop: tied with center on the demo set (both R@1 0.97, MRR 0.986; pad was worse),
+# sees the whole frame, and costs nothing at search time. Revisit with harder queries (M7).
+DEFAULT_CROP = "multicrop"
+MAX_CROPS = 4
+SQUARE_ENOUGH = 1.15  # frames closer to square than this get a single crop
+
+
+def variant_name(model: str, crop: str) -> str:
+    """Storage name for a model + crop method: 'clip-b32' or 'clip-b32+multicrop'."""
+    if crop not in CROPS:
+        raise EmbedError(f"unknown crop '{crop}'; known: {', '.join(CROPS)}")
+    return model if crop == "center" else f"{model}+{crop}"
+
+
+def split_variant(name: str) -> tuple[str, str]:
+    """Inverse of variant_name: 'clip-b32+pad' -> ('clip-b32', 'pad')."""
+    model, _, crop = name.partition("+")
+    return model, crop or "center"
+
+
+def crop_boxes(width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """Square boxes (left, top, right, bottom) evenly spread along the long side.
+
+    Count: 1 for near-square frames, else ceil(long / short) + 1, at most MAX_CROPS.
+    16:9 -> 3 (left, middle, right), 2.39:1 -> 4. The first and last squares touch
+    the frame edges and neighbours overlap, so every pixel is seen for frames up to
+    4:1; wider panoramas are sampled by 4 evenly spaced squares with gaps between.
+    """
+    side = min(width, height)
+    long_side = max(width, height)
+    ratio = long_side / side
+    n = 1 if ratio < SQUARE_ENOUGH else min(MAX_CROPS, math.ceil(ratio) + 1)
+    if n == 1:
+        offsets = [(long_side - side) // 2]
+    else:
+        offsets = [round(i * (long_side - side) / (n - 1)) for i in range(n)]
+    if width >= height:
+        return [(x, 0, x + side, side) for x in offsets]
+    return [(0, y, side, y + side) for y in offsets]
+
+
+def pad_geometry(width: int, height: int) -> tuple[int, int, int]:
+    """Square side and the (x, y) offset that centres the frame on it."""
+    side = max(width, height)
+    return side, (side - width) // 2, (side - height) // 2
+
+
 class ClipEmbedder:
     """An open_clip model ready to embed images and text into one shared vector space."""
 
@@ -115,11 +172,14 @@ class ClipEmbedder:
         name: str = DEFAULT_MODEL,
         weights: Path | None = None,
         device: str | None = None,
+        crop: str = DEFAULT_CROP,
     ):
         import open_clip
         import torch
 
         self.name = name
+        self.crop = crop
+        variant_name(name, crop)  # validates the crop name
         self.spec = get_spec(name)
         self.weights = find_weights(self.spec, weights)
         self.device = device or config.pick_device()
@@ -131,20 +191,40 @@ class ClipEmbedder:
         self.preprocess = preprocess
         self.tokenizer = open_clip.get_tokenizer(self.spec.arch)
         self._torch = torch
+        self.pad_colour = _normalize_mean_rgb(preprocess)
 
     def _finish(self, features) -> np.ndarray:
         features = features / features.norm(dim=-1, keepdim=True)
         return features.float().cpu().numpy()
 
-    def encode_images(self, paths: Sequence[Path]) -> tuple[np.ndarray, list[int]]:
-        """Embed images; returns (vectors, positions in `paths` that succeeded)."""
+    def _views(self, image) -> list:
+        """The square image(s) the model sees for one keyframe, per crop method."""
         from PIL import Image
 
-        tensors, ok = [], []
+        if self.crop == "center":
+            return [image]
+        if self.crop == "pad":
+            side, x, y = pad_geometry(*image.size)
+            canvas = Image.new("RGB", (side, side), self.pad_colour)
+            canvas.paste(image, (x, y))
+            return [canvas]
+        return [image.crop(box) for box in crop_boxes(*image.size)]
+
+    def encode_images(self, paths: Sequence[Path]) -> tuple[np.ndarray, list[int]]:
+        """Embed images; returns (vectors, positions in `paths` that succeeded).
+
+        With several views per image (multicrop), all views go through the model in
+        one batch, then each image's view vectors are averaged into one vector.
+        """
+        from PIL import Image
+
+        tensors, owners, ok = [], [], []
         for i, path in enumerate(paths):
             try:
                 with Image.open(path) as im:
-                    tensors.append(self.preprocess(im.convert("RGB")))
+                    views = self._views(im.convert("RGB"))
+                    tensors += [self.preprocess(v) for v in views]
+                owners += [len(ok)] * len(views)
                 ok.append(i)
             except OSError as exc:
                 log.warning("skipping unreadable image %s: %s", path, exc)
@@ -152,7 +232,8 @@ class ClipEmbedder:
             return np.empty((0, self.spec.dim), np.float32), []
         batch = self._torch.stack(tensors).to(self.device)
         with self._torch.inference_mode():
-            return self._finish(self.model.encode_image(batch)), ok
+            views = self._finish(self.model.encode_image(batch))
+        return average_views(views, owners, len(ok)), ok
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
         tokens = self.tokenizer(list(texts)).to(self.device)
@@ -160,8 +241,24 @@ class ClipEmbedder:
             return self._finish(self.model.encode_text(tokens))
 
 
+def average_views(views: np.ndarray, owners: list[int], n: int) -> np.ndarray:
+    """Average the unit vectors of each image's views and renormalise to length 1."""
+    sums = np.zeros((n, views.shape[1]), dtype=np.float32)
+    np.add.at(sums, np.asarray(owners), views)
+    return sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-12)
+
+
+def _normalize_mean_rgb(preprocess) -> tuple[int, int, int]:
+    """The colour the model's normalisation maps to zero: a neutral padding colour."""
+    for step in getattr(preprocess, "transforms", []):
+        mean = getattr(step, "mean", None)
+        if mean is not None and len(mean) == 3:
+            return tuple(round(float(m) * 255) for m in mean)
+    return (124, 116, 104)  # CLIP's usual mean, if the pipeline doesn't say
+
+
 def load_embedder(
-    name: str = DEFAULT_MODEL, weights: Path | None = None
+    name: str = DEFAULT_MODEL, weights: Path | None = None, crop: str = DEFAULT_CROP
 ) -> ClipEmbedder:
     """Factory used by the CLI (tests replace it with a small fake)."""
-    return ClipEmbedder(name, weights)
+    return ClipEmbedder(name, weights, crop=crop)

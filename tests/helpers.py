@@ -1,6 +1,11 @@
 """Shared test helpers (imported by test modules; pytest does not collect this file)."""
 
 import csv
+import zlib
+
+import numpy as np
+
+from shotseek import embed
 
 
 def _write(path, rows):
@@ -65,3 +70,24 @@ def write_ingest_tables(folder, clips):
     _write(folder / "clips.csv", c_rows)
     _write(folder / "shots.csv", s_rows)
     _write(folder / "keyframes.csv", k_rows)
+
+
+class FakeEmbedder:
+    """Stands in for CLIP: an image of clip X and the text 'X' get the same vector."""
+
+    def __init__(self, name, weights=None, crop="center"):
+        self.spec = embed.get_spec(name)
+        self.crop = crop
+
+    def _vec(self, word: str) -> np.ndarray:
+        v = np.random.default_rng(zlib.crc32(word.encode())).normal(size=self.spec.dim)
+        return (v / np.linalg.norm(v)).astype(np.float32)
+
+    def encode_images(self, paths):
+        # keyframes/<clip_id>/... -> the clip_id is the "content" of the image
+        return np.stack([self._vec(p.parent.name) for p in paths]), list(
+            range(len(paths))
+        )
+
+    def encode_text(self, texts):
+        return np.stack([self._vec(t) for t in texts])
