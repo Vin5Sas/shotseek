@@ -11,6 +11,7 @@ runs on the Mac, on Colab and later inside a ComfyUI node.
   SHOTSEEK_VIDEO_EXTS  comma-separated video extensions (default: see below)
   SHOTSEEK_DEVICE    force a device      (mps | cuda | cpu)
   SHOTSEEK_MODEL     default model for index/search (default: clip-b32)
+  SHOTSEEK_TAGS      tag vocabulary TOML (default: <data>/tags.toml, else built-in)
   HF_HOME            model cache         (default if unset: <data>/models)
 """
 
@@ -60,6 +61,9 @@ VALID_DEVICES = ("mps", "cuda", "cpu")
 
 # Default model name for `index` and `search`; empty means shotseek's own default.
 MODEL = os.environ.get("SHOTSEEK_MODEL", "").strip()
+
+# Tag vocabulary: used if the file exists, otherwise shotseek's built-in default.
+TAGS = _env_path("SHOTSEEK_TAGS", DATA_DIR / "tags.toml")
 
 
 def ensure_dirs() -> None:

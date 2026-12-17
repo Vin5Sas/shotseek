@@ -85,6 +85,16 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vector BLOB NOT NULL,
     PRIMARY KEY (model, keyframe_id)
 );
+CREATE TABLE IF NOT EXISTS tags (
+    model TEXT NOT NULL,
+    clip_id TEXT NOT NULL REFERENCES clips(clip_id) ON DELETE CASCADE,
+    shot_index INTEGER NOT NULL,
+    grp TEXT NOT NULL,
+    label TEXT NOT NULL,
+    prob REAL NOT NULL,
+    assigned INTEGER NOT NULL,
+    PRIMARY KEY (model, clip_id, shot_index, label)
+);
 CREATE TRIGGER IF NOT EXISTS embeddings_insert AFTER INSERT ON embeddings BEGIN
     UPDATE models SET generation = generation + 1 WHERE name = NEW.model;
 END;
@@ -348,6 +358,7 @@ class VectorIndex(Protocol):
         negatives: np.ndarray | None = None,
         negative_weight: float = 0.0,
         negative_mode: str = "whole",
+        allowed: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -373,12 +384,18 @@ class MatrixIndex:
         negatives: np.ndarray | None = None,
         negative_weight: float = 0.0,
         negative_mode: str = "whole",
+        allowed: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Top-k (scores, keyframe IDs), best first.
 
         Without negatives: score = similarity to the query.
 
-        With negatives, only the EXCESS similarity to an exclusion is penalised:
+        allowed: keyframe IDs that may be returned (a tag filter). Applied before
+        ranking ("pre-filter"), so the top k always comes from matching shots.
+
+        With negatives, mode "whole" (default) subtracts negative_weight x the
+        similarity to the strongest exclusion. Mode "excess" penalises only the
+        EXCESS similarity to an exclusion:
             excess_j = max(0, sim(exclusion j) - median of sim(exclusion j) over all)
             score    = sim(query) - negative_weight x max_j excess_j
         Every image is somewhat similar to any word (bright images to "snow", say);
@@ -386,7 +403,7 @@ class MatrixIndex:
         lose nothing; only shots that clearly show the excluded thing are pushed
         down. The strongest exclusion counts, not their sum, so a long exclude list
         cannot drown out the description. negative_mode="whole" subtracts the full
-        similarity instead (no median); kept for comparison by `evaluate`.
+        similarity instead (no median).
 
         The matrix is read in chunks, each multiplied by all query vectors at once
         (one matrix x matrix product; float16 is converted to float32 first).
@@ -406,12 +423,21 @@ class MatrixIndex:
             )
         q = np.concatenate(terms)
         q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+        mask = None if allowed is None else np.isin(self.ids, allowed)
+        if mask is not None:
+            k = min(k, int(mask.sum()))
+            if k <= 0:
+                return np.empty(0, np.float32), np.empty(0, np.int64)
         if use_negatives:
-            return self._search_with_negatives(q, k, negative_weight, negative_mode)
+            return self._search_with_negatives(
+                q, k, negative_weight, negative_mode, mask
+            )
         best_scores = np.empty(0, np.float32)
         best_rows = np.empty(0, np.int64)
         for start, block in self._chunks():
             scores = block @ q[0]
+            if mask is not None:
+                scores = np.where(mask[start : start + len(scores)], scores, -np.inf)
             if len(scores) > k:
                 top = np.argpartition(scores, -k)[-k:]
                 scores, rows = scores[top], top + start
@@ -424,7 +450,9 @@ class MatrixIndex:
                 best_scores, best_rows = best_scores[keep], best_rows[keep]
         return self._ranked(best_scores, best_rows)
 
-    def _search_with_negatives(self, q: np.ndarray, k: int, weight: float, mode: str):
+    def _search_with_negatives(
+        self, q: np.ndarray, k: int, weight: float, mode: str, mask=None
+    ):
         if mode not in NEGATIVE_MODES:
             raise StoreError(f"unknown negative mode '{mode}'")
         sims = np.empty((self.size, len(q)), dtype=np.float32)
@@ -436,6 +464,8 @@ class MatrixIndex:
         else:
             penalty = sims[:, 1:].max(axis=1)
         scores = sims[:, 0] - weight * penalty
+        if mask is not None:
+            scores = np.where(mask, scores, -np.inf)
         top = np.argpartition(scores, -k)[-k:] if k < len(scores) else np.arange(k)
         return self._ranked(scores[top], top)
 
@@ -561,6 +591,7 @@ def search(
     negatives: np.ndarray | None = None,
     negative_weight: float = 0.0,
     negative_mode: str = "whole",
+    allowed: np.ndarray | None = None,
 ) -> list[dict]:
     """Best shots for one query vector. Each shot appears once, with its best keyframe.
 
@@ -572,12 +603,14 @@ def search(
     """
     k = top_shots * fetch_factor
     while True:
-        scores, ids = index.search(query, k, negatives, negative_weight, negative_mode)
+        scores, ids = index.search(
+            query, k, negatives, negative_weight, negative_mode, allowed
+        )
         rows = _result_rows(conn, [int(i) for i in ids])
         best: dict[tuple[str, int], dict] = {}
         for score, kid in zip(scores, ids, strict=True):
             row = rows.get(int(kid))
-            if row is None:
+            if row is None or not np.isfinite(score):
                 continue
             key = (row["clip_id"], row["shot_index"])
             if key not in best:
@@ -609,3 +642,88 @@ def _result_rows(
         ):
             rows[r["id"]] = r
     return rows
+
+
+# --- tags ------------------------------------------------------------------------------------
+
+
+def tags_state(conn: sqlite3.Connection, model: str) -> str | None:
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (f"tags:{model}",)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def write_tags(conn: sqlite3.Connection, model: str, rows, state: str) -> None:
+    """Replace a model's shot tags in one transaction and remember what they reflect."""
+    with conn:
+        conn.execute("DELETE FROM tags WHERE model = ?", (model,))
+        conn.executemany(
+            "INSERT INTO tags VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    model,
+                    r.clip_id,
+                    r.shot_index,
+                    r.group,
+                    r.label,
+                    r.prob,
+                    int(r.assigned),
+                )
+                for r in rows
+            ],
+        )
+        conn.execute(
+            "INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (f"tags:{model}", state),
+        )
+
+
+def keyframes_with_tags(
+    conn: sqlite3.Connection, model: str, labels: list[str]
+) -> np.ndarray:
+    """IDs of keyframes whose shot carries ALL the given tags."""
+    placeholders = _placeholders(len(labels))
+    rows = conn.execute(
+        "SELECT k.id FROM keyframes k JOIN ("
+        "  SELECT clip_id, shot_index FROM tags"
+        f"  WHERE model = ? AND assigned = 1 AND label IN ({placeholders})"
+        "  GROUP BY clip_id, shot_index HAVING COUNT(DISTINCT label) = ?"
+        ") USING (clip_id, shot_index)",
+        [model, *labels, len(labels)],
+    ).fetchall()
+    return np.array([r[0] for r in rows], dtype=np.int64)
+
+
+def shot_tag_rows(conn: sqlite3.Connection, model: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT c.path, t.clip_id, t.shot_index, t.grp, t.label, t.prob, t.assigned "
+        "FROM tags t JOIN clips c USING (clip_id) WHERE t.model = ? "
+        "ORDER BY c.path, t.shot_index, t.grp, t.prob DESC",
+        (model,),
+    ).fetchall()
+
+
+def vectors_by_shot(conn: sqlite3.Connection, model: str, batch: int = 20_000):
+    """Yield (vectors, [(clip_id, shot_index), ...]) in batches that never split a shot.
+
+    Memory stays at about one batch (20,000 x 512 float32 = 40 MB) however large
+    the collection is.
+    """
+    dim = model_info(conn, model)["dim"]
+    cursor = conn.execute(
+        "SELECT k.clip_id, k.shot_index, e.vector FROM embeddings e "
+        "JOIN keyframes k ON k.id = e.keyframe_id WHERE e.model = ? "
+        "ORDER BY k.clip_id, k.shot_index, k.id",
+        (model,),
+    )
+    keys, blobs = [], []
+    for clip_id, shot_index, blob in cursor:
+        key = (clip_id, shot_index)
+        if len(keys) >= batch and key != keys[-1]:
+            yield np.frombuffer(b"".join(blobs), np.float32).reshape(-1, dim), keys
+            keys, blobs = [], []
+        keys.append(key)
+        blobs.append(blob)
+    if keys:
+        yield np.frombuffer(b"".join(blobs), np.float32).reshape(-1, dim), keys

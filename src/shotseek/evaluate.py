@@ -12,7 +12,7 @@ position of the first shot from the right clip, and summarise:
 Nothing here is specific to one dataset: the query and file columns are parameters.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -206,3 +206,160 @@ def evaluate_exclusions(
             top = ranked[:LEAK_AT]
             score.leak.append(sum(p in q.excluded for p in top) / max(len(top), 1))
     return scores
+
+
+# --- auto-tags against manifest labels -------------------------------------------------------
+
+
+@dataclass
+class ExclusiveReport:
+    group: str
+    labelled: int = 0  # clips whose manifest value is one of the group's labels
+    predicted: int = 0  # ... of which shotseek assigned a label
+    correct: int = 0
+    other: int = 0  # clips labelled with something else (e.g. "na")
+    other_abstained: int = 0  # ... where shotseek also assigned nothing
+
+    @property
+    def coverage(self) -> float:
+        return self.predicted / self.labelled if self.labelled else 0.0
+
+    @property
+    def accuracy(self) -> float:
+        return self.correct / self.predicted if self.predicted else 0.0
+
+
+@dataclass
+class LabelReport:
+    label: str
+    tp: int = 0
+    fp: int = 0
+    fn: int = 0
+
+    @property
+    def precision(self) -> float:
+        return self.tp / (self.tp + self.fp) if self.tp + self.fp else 0.0
+
+    @property
+    def recall(self) -> float:
+        return self.tp / (self.tp + self.fn) if self.tp + self.fn else 0.0
+
+    @property
+    def f1(self) -> float:
+        p, r = self.precision, self.recall
+        return 2 * p * r / (p + r) if p + r else 0.0
+
+
+def clip_tags(rows, vocab) -> dict[str, dict[str, str | set[str] | None]]:
+    """Per clip path: exclusive group -> label (or None), independent group -> labels.
+
+    Shots are combined like keyframes: exclusive probabilities are averaged,
+    independent ones take the maximum.
+    """
+    groups = {g.name: g for g in vocab.groups}
+    probs: dict[str, dict[str, dict[str, list[float]]]] = {}
+    for r in rows:
+        probs.setdefault(r["path"], {}).setdefault(r["grp"], {}).setdefault(
+            r["label"], []
+        ).append(r["prob"])
+    out: dict[str, dict] = {}
+    for path, by_group in probs.items():
+        out[path] = {}
+        for name, labels in by_group.items():
+            g = groups.get(name)
+            if g is None:
+                continue
+            if g.exclusive:
+                mean = {lab: sum(v) / len(v) for lab, v in labels.items()}
+                best = max(mean, key=mean.get)
+                out[path][name] = best if mean[best] >= g.min_confidence else None
+            else:
+                out[path][name] = {
+                    lab for lab, v in labels.items() if max(v) >= g.threshold
+                }
+    return out
+
+
+def tag_reports(predicted, manifest_rows, vocab, file_column, tags_column, separator):
+    """Compare clip tags with the manifest: exclusive groups by column, labels by tags."""
+    exclusive, labels = [], {}
+    for g in vocab.groups:
+        if g.exclusive:
+            if not manifest_rows or g.name not in manifest_rows[0]:
+                continue
+            report = ExclusiveReport(g.name)
+            for row in manifest_rows:
+                path = row[file_column].strip()
+                if path not in predicted:
+                    continue
+                truth = row[g.name].strip().lower()
+                guess = predicted[path].get(g.name)
+                if truth in g.labels:
+                    report.labelled += 1
+                    report.predicted += guess is not None
+                    report.correct += guess == truth
+                elif truth:
+                    report.other += 1
+                    report.other_abstained += guess is None
+            exclusive.append(report)
+        elif manifest_rows and tags_column in manifest_rows[0]:
+            for label in g.labels:
+                rep = labels.setdefault(label, LabelReport(label))
+                for row in manifest_rows:
+                    path = row[file_column].strip()
+                    if path not in predicted:
+                        continue
+                    truth = label in {
+                        t.strip().lower() for t in row[tags_column].split(separator)
+                    }
+                    guess = label in (predicted[path].get(g.name) or set())
+                    rep.tp += truth and guess
+                    rep.fp += guess and not truth
+                    rep.fn += truth and not guess
+    return exclusive, [r for r in labels.values() if r.tp + r.fn > 0]
+
+
+CONFIDENCE_SWEEP = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+THRESHOLD_SWEEP = (0.3, 0.5, 0.7, 0.9)
+
+
+def _with_group(vocab, name, **changes):
+    """A copy of the vocabulary with one group's settings changed."""
+    groups = [replace(g, **changes) if g.name == name else g for g in vocab.groups]
+    return replace(vocab, groups=groups)
+
+
+def sweep_tags(rows, manifest_rows, vocab, file_column, tags_column, separator):
+    """Re-score stored tag probabilities at other cut-offs, without re-indexing.
+
+    Returns {exclusive group: [(min_confidence, coverage, accuracy)]} and
+    {independent group: [(threshold, {label: f1}, mean f1)]}.
+    """
+    exclusive, independent = {}, {}
+    for g in vocab.groups:
+        values = CONFIDENCE_SWEEP if g.exclusive else THRESHOLD_SWEEP
+        for value in values:
+            setting = {"min_confidence": value} if g.exclusive else {"threshold": value}
+            trial = _with_group(vocab, g.name, **setting)
+            ex, labels = tag_reports(
+                clip_tags(rows, trial),
+                manifest_rows,
+                trial,
+                file_column,
+                tags_column,
+                separator,
+            )
+            if g.exclusive:
+                for r in ex:
+                    if r.group == g.name and r.labelled:
+                        exclusive.setdefault(g.name, []).append(
+                            (value, r.coverage, r.accuracy)
+                        )
+            else:
+                mine = [r for r in labels if r.label in g.labels]
+                if mine:
+                    f1 = {r.label: r.f1 for r in mine}
+                    independent.setdefault(g.name, []).append(
+                        (value, f1, sum(f1.values()) / len(f1))
+                    )
+    return exclusive, independent

@@ -27,6 +27,7 @@ from shotseek import (
     shots,
     store,
     synth,
+    tags,
 )
 from shotseek.log import get_logger, setup_logging
 
@@ -601,13 +602,45 @@ def index_cmd(
         index = store.open_index(
             conn, index_dir, variant, "float16" if compact else "float32"
         )
-    except (store.StoreError, embed.EmbedError) as exc:
+        loaded = {}
+
+        def get_embedder():
+            if "e" not in loaded:
+                loaded["e"] = (
+                    embedder if todo else embed.load_embedder(model, weights, crop=crop)
+                )
+            return loaded["e"]
+
+        retagged, shots_tagged = _update_tags(conn, variant, get_embedder)
+        if retagged:
+            typer.echo(f"  tagged {shots_tagged} shots")
+    except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
     typer.echo(
         f"index ready: {index.size} vectors ({index.vectors.dtype}) "
         f"in {_elapsed(time.time() - t0)}; {index_dir}"
     )
+
+
+def _update_tags(conn, variant: str, embedder_factory) -> tuple[bool, int]:
+    """Recompute a variant's shot tags if its vectors or the vocabulary changed.
+
+    Returns (recomputed?, number of shots tagged). Needs the text side of the model
+    for the vocabulary phrases; `embedder_factory` loads it only when needed.
+    """
+    vocab = tags.load_vocabulary(config.TAGS)
+    state = f"{vocab.digest}:{store.model_info(conn, variant)['generation']}"
+    if store.tags_state(conn, variant) == state:
+        return False, 0
+    phrases = tags.phrase_list(vocab)
+    vectors = query.embed_texts(embedder_factory(), phrases)
+    phrase_vectors = dict(zip(phrases, vectors, strict=True))
+    rows = []
+    for keyframe_vectors, keys in store.vectors_by_shot(conn, variant):
+        rows += tags.tag_shots(vocab, phrase_vectors, keyframe_vectors, keys)
+    store.write_tags(conn, variant, rows, state)
+    return True, len({(r.clip_id, r.shot_index) for r in rows})
 
 
 def _search_model(conn, collection: str, model: str | None, crop: str | None) -> str:
@@ -680,6 +713,16 @@ def search_cmd(
             "--like", help="Find shots like a result: clip.mp4 or clip.mp4@SHOT."
         ),
     ] = None,
+    tag_filter: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tag", help="Only shots with this tag (repeatable: all must match)."
+        ),
+    ] = None,
+    keep_example: Annotated[
+        bool,
+        typer.Option("--keep-example", help="Keep the --like examples in the results."),
+    ] = False,
     not_mode: Annotated[
         str, typer.Option("--not-mode", hidden=True)
     ] = query.DEFAULT_NEGATIVE_MODE,
@@ -709,6 +752,19 @@ def search_cmd(
         summary = parsed.summary()
         if images or likes:
             summary += f" | like: {len(images)} image(s), {len(likes)} result(s)"
+        allowed = None
+        if tag_filter:
+            wanted_tags = [t.strip().lower() for t in tag_filter if t.strip()]
+            known = tags.load_vocabulary(config.TAGS).label_group()
+            unknown = [t for t in wanted_tags if t not in known]
+            if unknown:
+                raise store.StoreError(
+                    f"unknown tag(s) {', '.join(unknown)}; known: {', '.join(known)}"
+                )
+            if store.tags_state(conn, variant) is None:
+                raise store.StoreError("no tags yet; run 'shotseek index' first")
+            allowed = store.keyframes_with_tags(conn, variant, wanted_tags)
+            summary += " | tags: " + ", ".join(wanted_tags)
         typer.echo(summary)
         t0 = time.perf_counter()
         parts = []
@@ -743,14 +799,17 @@ def search_cmd(
             negatives=unwanted,
             negative_weight=not_weight,
             negative_mode=not_mode,
+            allowed=allowed,
         )
-        hits = [h for h in hits if not _is_liked(h, likes)][:top]
+        if not keep_example:
+            hits = [h for h in hits if not _is_liked(h, likes)]
+        hits = hits[:top]
         elapsed_ms = (time.perf_counter() - t0) * 1000
-    except (store.StoreError, embed.EmbedError) as exc:
+    except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
     if not hits:
-        typer.echo("no results (is the collection empty?)")
+        typer.echo("no results (empty collection, or no shot has all the tags)")
         return
     width = max(len(h["path"]) for h in hits)
     for rank, h in enumerate(hits, start=1):
@@ -793,6 +852,10 @@ def evaluate_cmd(
             help='Score "A, not B" queries built from a tags column (mAP).',
         ),
     ] = False,
+    tag_check: Annotated[
+        bool,
+        typer.Option("--tags", help="Compare auto-tags with the manifest's columns."),
+    ] = False,
     tags_column: Annotated[
         str, typer.Option("--tags-column", help="Column with tags for --exclusions.")
     ] = "subjects",
@@ -811,6 +874,17 @@ def evaluate_cmd(
             )
         conn, index_dir = _open_db(collection)
         known = {r[0] for r in conn.execute("SELECT path FROM clips")}
+        if tag_check:
+            _evaluate_tags(
+                conn,
+                models,
+                crops,
+                manifest_path or config.MANIFEST,
+                file_column,
+                tags_column,
+                tags_separator,
+            )
+            return
         if exclusions:
             _evaluate_exclusions(
                 conn,
@@ -928,6 +1002,132 @@ def _evaluate_exclusions(
                     f"  {r.rule:<8} {r.weight:>6.1f}  {r.mean_ap:>6.3f}  "
                     f"{r.mean_leak:>10.0%}"
                 )
+
+
+def _evaluate_tags(conn, models, crops, manifest_path, file_column, tags_column, sep):
+    """Auto-tags vs manifest labels, per indexed variant."""
+    vocab = tags.load_vocabulary(config.TAGS)
+    rows = manifest.read_rows(manifest_path)
+    variants = [
+        v
+        for v in store.indexed_models(conn)
+        if (not models or embed.split_variant(v)[0] in models)
+        and (not crops or embed.split_variant(v)[1] in crops)
+    ]
+    untagged = [v for v in variants if not store.shot_tag_rows(conn, v)]
+    for variant in variants:
+        tag_rows = store.shot_tag_rows(conn, variant)
+        if not tag_rows:
+            continue
+        predicted = evaluate.clip_tags(tag_rows, vocab)
+        exclusive, labels = evaluate.tag_reports(
+            predicted, rows, vocab, file_column, tags_column, sep
+        )
+        typer.echo(f"\n{variant}")
+        typer.echo(
+            f"  {'group':<10} {'clips':>5} {'tagged':>7} {'accuracy':>9}  "
+            "other values (e.g. na): left untagged"
+        )
+        for r in exclusive:
+            other = f"{r.other_abstained}/{r.other}" if r.other else "-"
+            typer.echo(
+                f"  {r.group:<10} {r.labelled:>5} {r.coverage:>7.0%} "
+                f"{r.accuracy:>9.0%}  {other}"
+            )
+        if labels:
+            typer.echo(
+                f"  {'label':<10} {'precision':>9} {'recall':>7} {'F1':>5}  "
+                f"(vs '{tags_column}')"
+            )
+            for r in sorted(labels, key=lambda r: -r.f1):
+                typer.echo(
+                    f"  {r.label:<10} {r.precision:>9.2f} {r.recall:>7.2f} {r.f1:>5.2f}"
+                )
+            macro = sum(r.f1 for r in labels) / len(labels)
+            typer.echo(f"  {'mean F1':<10} {'':>9} {'':>7} {macro:>5.2f}")
+        _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep)
+    if untagged:
+        typer.echo(
+            f"\nnot tagged, so not evaluated: {', '.join(untagged)} "
+            "(index that model and crop to include it)"
+        )
+
+
+def _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep):
+    """Other cut-offs from the same stored probabilities (no re-index needed)."""
+    exclusive, independent = evaluate.sweep_tags(
+        tag_rows, rows, vocab, file_column, tags_column, sep
+    )
+    current = {g.name: g for g in vocab.groups}
+    typer.echo("  min_confidence sweep: tagged / accuracy  (* = current setting)")
+    for name, points in exclusive.items():
+        cells = [
+            f"{v:.1f}{'*' if abs(v - current[name].min_confidence) < 1e-9 else ' '}"
+            f" {cov:>4.0%}/{acc:<4.0%}"
+            for v, cov, acc in points
+        ]
+        typer.echo(f"  {name:<10} " + "  ".join(cells))
+    for name, points in independent.items():
+        typer.echo(f"  {name} threshold sweep: F1 per label (* = current setting)")
+        labels = sorted(points[0][1])
+        head = "".join(
+            f"{v:>6.1f}{'*' if abs(v - current[name].threshold) < 1e-9 else ' '}"
+            for v, _, _ in points
+        )
+        typer.echo(f"  {'':<10}{head}")
+        for label in labels:
+            typer.echo(
+                f"  {label:<10}" + "".join(f"{f1[label]:>6.2f} " for _, f1, _ in points)
+            )
+        typer.echo(f"  {'mean F1':<10}" + "".join(f"{m:>6.2f} " for _, _, m in points))
+
+
+@app.command(name="tags")
+def tags_cmd(
+    collection: Annotated[str, _COLLECTION] = "raw",
+    model: Annotated[str | None, _MODEL] = None,
+    crop: Annotated[str | None, _CROP] = None,
+    init: Annotated[
+        bool,
+        typer.Option(
+            "--init", help="Write the default vocabulary to edit (SHOTSEEK_TAGS)."
+        ),
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Overwrite with --init.")
+    ] = False,
+) -> None:
+    """Show each shot's auto-tags, or write an editable tag vocabulary (--init)."""
+    if init:
+        path = config.TAGS
+        if path.exists() and not force:
+            log.error("%s exists; use --force to overwrite", path)
+            raise typer.Exit(code=1)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(tags.DEFAULT_VOCABULARY, encoding="utf-8")
+        typer.echo(f"wrote {path}; edit it, then run 'shotseek index' to re-tag")
+        return
+    try:
+        if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
+            raise store.StoreError(f"no index for '{collection}'; run 'shotseek index'")
+        conn, _ = _open_db(collection)
+        variant = _search_model(conn, collection, model, crop)
+        rows = store.shot_tag_rows(conn, variant)
+        if not rows:
+            raise store.StoreError("no tags yet; run 'shotseek index'")
+    except (store.StoreError, embed.EmbedError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    shots: dict[tuple[str, int], list[str]] = {}
+    for r in rows:
+        key = (r["path"], r["shot_index"])
+        shots.setdefault(key, [])
+        if r["assigned"]:
+            shots[key].append(f"{r['label']} {r['prob']:.2f}")
+    width = max(len(p) for p, _ in shots)
+    typer.echo(f"{variant}: tags per shot (probability)")
+    for (path, shot), assigned in shots.items():
+        typer.echo(f"  {path:<{width}}  shot {shot:<3} {', '.join(assigned) or '-'}")
 
 
 if __name__ == "__main__":
