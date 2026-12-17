@@ -6,6 +6,52 @@ follow [Semantic Versioning](https://semver.org/) from the first release.
 
 ## [Unreleased]
 
+### M4: smarter queries
+
+#### Added
+- Crop methods for wide frames (`index --crop center|pad|multicrop`): `multicrop` covers a
+  frame with overlapping squares (three for 16:9, at most four) and averages their vectors.
+  Vectors are stored per variant (`clip-b32+multicrop`), so crops can be compared side by side.
+- `shotseek evaluate`: Recall@1/5/10 and MRR of the manifest descriptions per model and crop;
+  `--exclusions` scores "A, not B" queries built from the subjects column (mAP and how often
+  B still appears in the top 5); `--tags` compares automatic tags with the manifest columns
+  (accuracy and coverage per group, precision/recall/F1 per label) and shows every cut-off
+  from the stored probabilities; `--misses` lists queries not ranked first.
+- Exclusions: `-word` or `-"a phrase"` in the description, or `--not "a, b"` (repeatable);
+  a hyphen inside a word (`close-up`) is left alone. Score = match - weight x best exclusion
+  match (`--not-weight`, default 0.5).
+- `search --image` (one or more pictures, averaged) and `search --like clip.mp4@SHOT` (a
+  previous result, from its stored vectors); the example is left out of the results unless
+  `--keep-example` is given.
+- Safe image loading: size checked from the header before decoding (100 megapixel limit),
+  EXIF rotation applied, shrunk to a 480-pixel short edge while decoding.
+- Prompt templates ("a photo of ...", "a film still of ...") averaged for descriptions of
+  8 words or fewer; `--no-templates` turns them off.
+- Zero-shot tags (`tags.py`): `index` tags every shot for time of day, interior/exterior,
+  shot size and twelve content labels from a vocabulary of phrases, stored with their
+  probabilities and recomputed only when the vectors or the vocabulary change.
+- `search --tag LABEL` (repeatable, all must match): a pre-filter applied before ranking,
+  so matching shots are never pushed out of the top results.
+- `shotseek tags`: each shot's tags; `--init` writes the vocabulary to `data/tags.toml`
+  (`SHOTSEEK_TAGS`) for editing.
+- Manifest: `time = na` for shots with no visible time of day, with labelling rules.
+
+#### Changed
+- Default crop is `multicrop` (tied with `center` at Recall@1 0.97 / MRR 0.986 on the demo
+  set; `pad` 0.94 / 0.967); `search` prefers the default crop when a collection has several.
+- Search combines all query parts with equal weight (mean of unit vectors).
+
+#### Decided by measurement
+- Exclusion rule and weight: subtract 0.5 x the best exclusion match (mAP 0.710 for
+  ViT-B/32 and 0.720 for ViT-L/14, vs 0.673 / 0.643 without exclusions; B in the top 5
+  dropped from 20% to 12%). Weights 1.0 and 1.5 and a median-baseline rule scored lower.
+- Tag cut-offs kept at 0.6 (time, location), 0.4 (shot size) and 0.5 (content): other
+  values changed accuracy or F1 by a clip or less. Shot size stays below 70% at every
+  cut-off and is documented as unreliable.
+- Adding more `person` phrases ("a man", "a woman", "a group of people") was tried and
+  reverted: averaging different subjects moved the label towards the generic background
+  phrase and lowered F1 from 0.42 to 0.13.
+
 ### M3: index and text search
 
 #### Added

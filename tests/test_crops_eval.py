@@ -150,3 +150,8 @@ def test_search_and_crop_selection(project):
     runner.invoke(app, ["index", "--model", "clip-l14"])
     assert runner.invoke(app, ["search", "beach"]).exit_code == 1  # two models: ask
     assert runner.invoke(app, ["index", "--crop", "zoom"]).exit_code == 1
+
+
+def test_describe_variant_names_the_crop():
+    assert embed.describe_variant("clip-l14") == "clip-l14 (center crop)"
+    assert embed.describe_variant("clip-b32+multicrop") == "clip-b32 (multicrop)"

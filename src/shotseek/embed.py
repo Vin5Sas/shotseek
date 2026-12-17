@@ -137,6 +137,12 @@ def split_variant(name: str) -> tuple[str, str]:
     return model, crop or "center"
 
 
+def describe_variant(name: str) -> str:
+    """Readable variant name for messages: 'clip-l14' -> 'clip-l14 (center crop)'."""
+    model, crop = split_variant(name)
+    return f"{model} ({crop} crop)" if crop == "center" else f"{model} ({crop})"
+
+
 def crop_boxes(width: int, height: int) -> list[tuple[int, int, int, int]]:
     """Square boxes (left, top, right, bottom) evenly spread along the long side.
 

@@ -857,7 +857,10 @@ def evaluate_cmd(
         typer.Option("--tags", help="Compare auto-tags with the manifest's columns."),
     ] = False,
     tags_column: Annotated[
-        str, typer.Option("--tags-column", help="Column with tags for --exclusions.")
+        str,
+        typer.Option(
+            "--tags-column", help="Column with tags (used by --exclusions and --tags)."
+        ),
     ] = "subjects",
     tags_separator: Annotated[
         str, typer.Option("--tags-separator", help="Separator inside the tags column.")
@@ -1048,7 +1051,8 @@ def _evaluate_tags(conn, models, crops, manifest_path, file_column, tags_column,
         _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep)
     if untagged:
         typer.echo(
-            f"\nnot tagged, so not evaluated: {', '.join(untagged)} "
+            "\nnot tagged, so not evaluated: "
+            f"{', '.join(embed.describe_variant(v) for v in untagged)} "
             "(index that model and crop to include it)"
         )
 
