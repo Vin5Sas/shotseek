@@ -23,4 +23,5 @@ data/*
 notebooks/output/
 notebooks/scratch*
 !data/demo_manifest.schema.toml
+!data/queries_holdout.csv
 !data/shot_tests_*

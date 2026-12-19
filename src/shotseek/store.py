@@ -20,6 +20,7 @@ can replace MatrixIndex later (e.g. an approximate index for tens of millions).
 """
 
 import csv
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -94,6 +95,23 @@ CREATE TABLE IF NOT EXISTS tags (
     prob REAL NOT NULL,
     assigned INTEGER NOT NULL,
     PRIMARY KEY (model, clip_id, shot_index, label)
+);
+CREATE TABLE IF NOT EXISTS caption_sets (
+    name TEXT PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT '',
+    prompt_digest TEXT NOT NULL,
+    source TEXT NOT NULL,
+    imported_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS captions (
+    name TEXT NOT NULL REFERENCES caption_sets(name) ON DELETE CASCADE,
+    keyframe_id INTEGER NOT NULL REFERENCES keyframes(id) ON DELETE CASCADE,
+    caption TEXT NOT NULL,
+    time_of_day TEXT NOT NULL,
+    location TEXT NOT NULL,
+    shot_size TEXT NOT NULL,
+    subjects TEXT NOT NULL,
+    PRIMARY KEY (name, keyframe_id)
 );
 CREATE TRIGGER IF NOT EXISTS embeddings_insert AFTER INSERT ON embeddings BEGIN
     UPDATE models SET generation = generation + 1 WHERE name = NEW.model;
@@ -727,3 +745,91 @@ def vectors_by_shot(conn: sqlite3.Connection, model: str, batch: int = 20_000):
         blobs.append(blob)
     if keys:
         yield np.frombuffer(b"".join(blobs), np.float32).reshape(-1, dim), keys
+
+
+# --- captions (imported from files; see captions.py) --------------------------------------
+
+
+def keyframe_jobs(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every keyframe with what an external captioner needs to find and label it."""
+    return conn.execute(
+        "SELECT k.id, k.clip_id, k.shot_index, k.k, k.frame, k.keyframe, c.path, "
+        "c.orientation FROM keyframes k JOIN clips c ON c.clip_id = k.clip_id "
+        "ORDER BY c.path, k.shot_index, k.k"
+    ).fetchall()
+
+
+def captioned_ids(conn: sqlite3.Connection, name: str) -> set[int]:
+    rows = conn.execute("SELECT keyframe_id FROM captions WHERE name = ?", (name,))
+    return {r[0] for r in rows}
+
+
+def write_captions(
+    conn: sqlite3.Connection,
+    name: str,
+    note: str,
+    digest: str,
+    source: str,
+    answers: dict[int, dict],
+) -> None:
+    """Store a caption set in one transaction: all of it, or nothing.
+
+    A keyframe already captioned under this name gets the new caption (replace, not add).
+    Every value goes in as a query parameter, so text is always stored as plain data.
+    """
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    with conn:
+        conn.execute(
+            "INSERT INTO caption_sets (name, note, prompt_digest, source, imported_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET "
+            "note = CASE WHEN excluded.note = '' THEN note ELSE excluded.note END, "
+            "prompt_digest = excluded.prompt_digest, source = excluded.source, "
+            "imported_at = excluded.imported_at",
+            (name, note, digest, source, now),
+        )
+        conn.executemany(
+            "INSERT INTO captions (name, keyframe_id, caption, time_of_day, location, "
+            "shot_size, subjects) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (name, keyframe_id) DO UPDATE SET caption = excluded.caption, "
+            "time_of_day = excluded.time_of_day, location = excluded.location, "
+            "shot_size = excluded.shot_size, subjects = excluded.subjects",
+            [
+                (
+                    name,
+                    kid,
+                    a["caption"],
+                    a["time_of_day"],
+                    a["location"],
+                    a["shot_size"],
+                    json.dumps(a["subjects"], ensure_ascii=False),
+                )
+                for kid, a in answers.items()
+            ],
+        )
+
+
+def caption_sets(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT s.name, s.note, s.prompt_digest, s.source, s.imported_at, "
+        "COUNT(c.keyframe_id) AS keyframes, "
+        "COALESCE(SUM(LENGTH(c.caption) + LENGTH(c.subjects)), 0) AS text_bytes "
+        "FROM caption_sets s LEFT JOIN captions c ON c.name = s.name "
+        "GROUP BY s.name ORDER BY s.name"
+    ).fetchall()
+
+
+def drop_captions(conn: sqlite3.Connection, name: str) -> int:
+    """Delete a caption set, then VACUUM so the file actually shrinks on disk."""
+    with conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM captions WHERE name = ?", (name,)
+        ).fetchone()[0]
+        deleted = conn.execute(
+            "DELETE FROM caption_sets WHERE name = ?", (name,)
+        ).rowcount
+    if not deleted:
+        raise StoreError(f"no caption set named {name!r}")
+    conn.execute("VACUUM")
+    return count

@@ -15,6 +15,7 @@ import typer
 
 from shotseek import (
     __version__,
+    captions,
     config,
     embed,
     evaluate,
@@ -1132,6 +1133,189 @@ def tags_cmd(
     typer.echo(f"{variant}: tags per shot (probability)")
     for (path, shot), assigned in shots.items():
         typer.echo(f"  {path:<{width}}  shot {shot:<3} {', '.join(assigned) or '-'}")
+
+
+# --- captions: exchanged as files with any external captioning tool -----------------------
+
+captions_app = typer.Typer(
+    help="Captions from any vision-language model, exchanged as files.",
+    no_args_is_help=True,
+)
+app.add_typer(captions_app, name="captions")
+
+
+def _synced_db(collection: str):
+    """Open the collection's database, brought up to date with its ingest tables."""
+    conn, _ = _open_db(collection)
+    store.sync_tables(conn, config.INGEST_DIR / collection)
+    return conn
+
+
+@captions_app.command(name="export")
+def captions_export(
+    out: Annotated[
+        Path | None,
+        typer.Argument(
+            help="Folder to write (default: data/caption_jobs/<collection>)."
+        ),
+    ] = None,
+    collection: Annotated[str, _COLLECTION] = "raw",
+    missing_only: Annotated[
+        bool,
+        typer.Option(
+            "--missing-only", help="Only keyframes without a caption in --name."
+        ),
+    ] = False,
+    name: Annotated[
+        str | None, typer.Option("--name", help="Caption set (for --missing-only).")
+    ] = None,
+) -> None:
+    """Write the keyframes to caption, with the prompt, schema and instructions."""
+    try:
+        if missing_only and not name:
+            raise captions.CaptionError(
+                "--missing-only needs --name (which caption set?)"
+            )
+        conn = _synced_db(collection)
+        skip = (
+            store.captioned_ids(conn, captions.check_name(name))
+            if missing_only
+            else set()
+        )
+        rows = store.keyframe_jobs(conn)
+    except (store.StoreError, captions.CaptionError) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    jobs = [
+        {
+            "key": captions.job_key(r["clip_id"], r["shot_index"], r["k"], r["frame"]),
+            "image": str((config.CACHE_DIR / r["keyframe"]).resolve()),
+            "clip": r["path"],
+            "shot": r["shot_index"],
+            "orientation": r["orientation"],
+        }
+        for r in rows
+        if r["id"] not in skip
+    ]
+    folder = out or config.DATA_DIR / "caption_jobs" / collection
+    captions.write_jobs(folder, jobs)
+    what = f"{len(jobs)} keyframes" + (
+        f" without a '{name}' caption" if missing_only else ""
+    )
+    typer.echo(f"wrote {what} to {folder}")
+    typer.echo(
+        "  jobs.jsonl, prompt.txt, schema.json, README.txt (read README.txt first)"
+    )
+
+
+@captions_app.command(name="import")
+def captions_import(
+    results: Annotated[Path, typer.Argument(help="Results file (JSON Lines).")],
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Name for this caption set, e.g. qwen3.5-4b."),
+    ] = None,
+    collection: Annotated[str, _COLLECTION] = "raw",
+    note: Annotated[
+        str,
+        typer.Option("--note", help="Optional description, e.g. model and settings."),
+    ] = "",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Check the file only; store nothing.")
+    ] = False,
+) -> None:
+    """Check a results file line by line and store the valid captions."""
+    try:
+        if not name:
+            raise captions.CaptionError(
+                "--name is required: name this caption set, e.g. "
+                f"--name {captions.suggest_name(results.name)}"
+            )
+        captions.check_name(name)
+        note = captions.clean_text(note, 200, "note") if note.strip() else ""
+        conn = _synced_db(collection)
+        ids = {
+            captions.job_key(r["clip_id"], r["shot_index"], r["k"], r["frame"]): r["id"]
+            for r in store.keyframe_jobs(conn)
+        }
+        report = captions.read_results(results, set(ids))
+        rejects_file = captions.write_rejects(results, report.rejects)
+        if report.accepted and not dry_run:
+            store.write_captions(
+                conn,
+                name,
+                note,
+                captions.prompt_digest(),
+                results.name,
+                {ids[k]: a for k, a in report.accepted.items()},
+            )
+    except (store.StoreError, captions.CaptionError, captions.InvalidLine) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    verb = "valid (dry run, nothing stored)" if dry_run else f"imported into '{name}'"
+    typer.echo(f"{len(report.accepted)} {verb}, {len(report.rejects)} rejected")
+    if report.ignored_fields:
+        typer.echo(
+            f"  ignored extra fields: {', '.join(sorted(report.ignored_fields))}"
+        )
+    if rejects_file:
+        typer.echo(f"  rejected lines and reasons: {rejects_file}")
+        for r in report.rejects[:5]:
+            typer.echo(f"    line {r['line']}: {r['reason']}")
+        if len(report.rejects) > 5:
+            typer.echo(f"    ... and {len(report.rejects) - 5} more")
+    missing = len(ids) - len(store.captioned_ids(conn, name)) if not dry_run else None
+    if missing:
+        typer.echo(
+            f"  {missing} keyframe{'s' if missing != 1 else ''} still without a '{name}' "
+            "caption; to redo them: "
+            f"shotseek captions export --missing-only --name {name} --collection {collection}"
+        )
+
+
+@captions_app.command(name="list")
+def captions_list(collection: Annotated[str, _COLLECTION] = "raw") -> None:
+    """Show the caption sets stored for a collection."""
+    try:
+        conn = _synced_db(collection)
+        sets = store.caption_sets(conn)
+        total = len(store.keyframe_jobs(conn))
+    except store.StoreError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    if not sets:
+        typer.echo("no caption sets yet (see 'shotseek captions export --help')")
+        return
+    for s in sets:
+        kb = s["text_bytes"] / 1024
+        typer.echo(
+            f"{s['name']}: {s['keyframes']}/{total} keyframes, {kb:.0f} KB of text, "
+            f"prompt {s['prompt_digest']}, from {s['source']} at {s['imported_at']}"
+        )
+        if s["note"]:
+            typer.echo(f"  note: {s['note']}")
+
+
+@captions_app.command(name="drop")
+def captions_drop(
+    name: Annotated[str, typer.Argument(help="Caption set to delete.")],
+    collection: Annotated[str, _COLLECTION] = "raw",
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Do not ask for confirmation.")
+    ] = False,
+) -> None:
+    """Delete a caption set and give its space back to the disk."""
+    if not yes and not typer.confirm(
+        f"Delete caption set '{name}' from '{collection}'?"
+    ):
+        raise typer.Exit(code=1)
+    try:
+        conn, _ = _open_db(collection)
+        count = store.drop_captions(conn, name)
+    except store.StoreError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"deleted '{name}' ({count} captions); database compacted")
 
 
 if __name__ == "__main__":
