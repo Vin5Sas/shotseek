@@ -833,3 +833,14 @@ def drop_captions(conn: sqlite3.Connection, name: str) -> int:
         raise StoreError(f"no caption set named {name!r}")
     conn.execute("VACUUM")
     return count
+
+
+def caption_rows(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
+    """A caption set's answers, with the clip path of each keyframe."""
+    return conn.execute(
+        "SELECT c.path, k.shot_index, cap.caption, cap.time_of_day, cap.location, "
+        "cap.shot_size, cap.subjects FROM captions cap "
+        "JOIN keyframes k ON k.id = cap.keyframe_id JOIN clips c ON c.clip_id = k.clip_id "
+        "WHERE cap.name = ? ORDER BY c.path, k.shot_index, k.k",
+        (name,),
+    ).fetchall()

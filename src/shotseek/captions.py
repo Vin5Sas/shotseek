@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -276,3 +277,101 @@ def write_jobs(out_dir: Path, jobs: list[dict]) -> None:
         tmp = out_dir / (name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(out_dir / name)
+
+
+# --- turning caption answers into tags, for evaluation and filtering ----------------------
+
+# Caption values -> the label codes used by tag vocabularies and the manifest.
+# cannot_tell maps to None: the model abstained.
+EXCLUSIVE_FIELDS = {
+    "time": ("time_of_day", {"day": "day", "night": "night", "twilight": "twilight"}),
+    "location": ("location", {"interior": "int", "exterior": "ext"}),
+    "shot_size": (
+        "shot_size",
+        {
+            "extreme_close_up": "ecu",
+            "close_up": "cu",
+            "medium": "ms",
+            "wide": "ws",
+            "extreme_wide": "ews",
+        },
+    ),
+}
+
+# Content labels -> words that count as that label when they appear in a caption or its
+# subjects (singular forms; plurals are reduced before matching). Fixed in advance and
+# general, not fitted to particular clips.
+CONTENT_WORDS = {
+    "person": {
+        "person", "people", "man", "men", "woman", "women", "child", "kid", "baby",
+        "boy", "girl", "chef", "player", "crowd", "visitor", "rider", "pedestrian",
+    },
+    "animal": {
+        "animal", "dog", "husky", "puppy", "cat", "chipmunk", "squirrel", "giraffe",
+        "rhino", "sheep", "lamb", "bird", "horse", "cow", "deer", "elephant", "zebra",
+    },
+    "vehicle": {
+        "vehicle", "car", "bus", "truck", "van", "motorbike", "motorcycle", "scooter",
+        "bicycle", "bike", "train", "tram", "boat", "ship", "taxi",
+    },
+    "fire": {"fire", "flame", "bonfire", "campfire", "ember"},
+    "water": {"water", "sea", "ocean", "river", "lake", "stream", "wave", "pond"},
+    "snow": {"snow", "snowy", "snowfall"},
+    "sky": {"sky"},
+    "building": {"building", "skyscraper", "temple", "house", "tower", "architecture"},
+    "food": {
+        "food", "burger", "sandwich", "fruit", "banana", "apple", "orange", "grape",
+        "dough", "pasta", "tomato", "egg", "seed", "bread", "vegetable", "meal",
+    },
+    "tree": {"tree", "pine", "forest"},
+    "flower": {"flower", "blossom"},
+    "city": {"city", "skyline", "cityscape", "urban"},
+}  # fmt: skip
+
+_WORD = re.compile(r"[a-z]+")
+
+
+def singular(word: str) -> str:
+    """A rough singular form, enough for matching ("trees" -> "tree", "buses" -> "bus")."""
+    if word in {"people", "men", "women", "children", "sheep"}:
+        return word
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith(("ches", "shes", "sses", "xes", "uses")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def content_labels(caption: str, subjects: list[str]) -> set[str]:
+    """Content labels whose words appear in the caption or the subjects."""
+    words = {singular(w) for w in _WORD.findall(" ".join([caption, *subjects]).lower())}
+    return {label for label, vocab in CONTENT_WORDS.items() if words & vocab}
+
+
+def clip_predictions(rows) -> dict[str, dict]:
+    """Per clip path: exclusive group -> label (or None to abstain), "content" -> labels.
+
+    Keyframes vote: an exclusive group takes the most common answer across the clip's
+    keyframes; a tie, or cannot_tell winning, means no tag. A content label counts if
+    any keyframe mentions it.
+    """
+    votes: dict[str, dict[str, Counter]] = {}
+    content: dict[str, set[str]] = {}
+    for r in rows:
+        path = r["path"]
+        for group, (column, codes) in EXCLUSIVE_FIELDS.items():
+            votes.setdefault(path, {}).setdefault(group, Counter())[
+                codes.get(r[column])
+            ] += 1
+        subjects = json.loads(r["subjects"])
+        content.setdefault(path, set()).update(content_labels(r["caption"], subjects))
+    out: dict[str, dict] = {}
+    for path, groups in votes.items():
+        out[path] = {"content": content[path]}
+        for group, counter in groups.items():
+            ranked = counter.most_common(2)
+            tie = len(ranked) > 1 and ranked[0][1] == ranked[1][1]
+            out[path][group] = None if tie else ranked[0][0]
+    return out

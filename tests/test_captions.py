@@ -205,3 +205,53 @@ def test_imported_text_is_stored_as_plain_data(project):
 def test_missing_only_needs_a_name(project):
     res = runner.invoke(app, ["captions", "export", "--missing-only"])
     assert res.exit_code == 1 and "needs --name" in res.output
+
+
+# --- captions as tags ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [("trees", "tree"), ("buses", "bus"), ("berries", "berry"), ("glass", "glass"),
+     ("people", "people"), ("sheep", "sheep"), ("gas", "gas"), ("matches", "match")],
+)  # fmt: skip
+def test_singular(word, expected):
+    assert captions.singular(word) == expected
+
+
+def test_content_labels_from_caption_and_subjects():
+    found = captions.content_labels(
+        "Two women walk past parked cars under a cloudy sky.", ["pine trees", "dogs"]
+    )
+    assert found == {"person", "vehicle", "sky", "tree", "animal"}
+    assert captions.content_labels("A chef rolls dough.", []) == {"person", "food"}
+    assert captions.content_labels("hands holding a seed", ["hand"]) == {"food"}
+
+
+def _row(path, time="day", location="exterior", shot="wide", caption="x", subjects=()):
+    return {
+        "path": path,
+        "caption": caption,
+        "time_of_day": time,
+        "location": location,
+        "shot_size": shot,
+        "subjects": json.dumps(list(subjects)),
+    }
+
+
+def test_keyframes_vote_per_clip():
+    rows = [
+        _row("a.mp4", time="night", caption="a bonfire"),
+        _row("a.mp4", time="night", shot="medium"),
+        _row("a.mp4", time="day", shot="medium", subjects=["dog"]),
+        _row("b.mp4", time="day"),
+        _row("b.mp4", time="night"),  # tie -> no tag
+        _row("c.mp4", time="cannot_tell", location="cannot_tell"),
+        _row("c.mp4", time="cannot_tell", location="interior"),
+    ]
+    out = captions.clip_predictions(rows)
+    assert out["a.mp4"]["time"] == "night" and out["a.mp4"]["shot_size"] == "ms"
+    assert out["a.mp4"]["content"] == {"fire", "animal"}  # any keyframe counts
+    assert out["b.mp4"]["time"] is None
+    assert out["c.mp4"]["time"] is None  # cannot_tell won: abstain
+    assert out["c.mp4"]["location"] is None  # tie between cannot_tell and interior

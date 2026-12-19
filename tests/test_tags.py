@@ -248,3 +248,33 @@ def test_keep_example(project):
         app, ["search", "--like", "beach.mp4", "--keep-example", "--top", "1"]
     )
     assert "beach.mp4" in kept.output.split("result(s)")[1]
+
+
+def test_evaluate_tags_reports_caption_sets(project):
+    import json as _json
+
+    runner.invoke(app, ["index"])
+    out = project / "jobs"
+    assert runner.invoke(app, ["captions", "export", str(out)]).exit_code == 0
+    jobs = [_json.loads(x) for x in (out / "jobs.jsonl").read_text().splitlines()]
+    answer = {
+        "caption": "A sunny beach with water and sky.",
+        "time_of_day": "day",
+        "location": "exterior",
+        "shot_size": "wide",
+        "subjects": ["water", "sky"],
+    }
+    results = project / "r.jsonl"
+    results.write_text(
+        "".join(_json.dumps({"key": j["key"], **answer}) + "\n" for j in jobs)
+    )
+    assert (
+        runner.invoke(
+            app, ["captions", "import", str(results), "--name", "fake-vlm"]
+        ).exit_code
+        == 0
+    )
+    report = runner.invoke(app, ["evaluate", "--tags"])
+    assert report.exit_code == 0, report.output
+    section = report.output.split("captions: fake-vlm")[1]
+    assert "time" in section and "water" in section and "sky" in section

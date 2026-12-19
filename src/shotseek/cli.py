@@ -1024,38 +1024,59 @@ def _evaluate_tags(conn, models, crops, manifest_path, file_column, tags_column,
         if not tag_rows:
             continue
         predicted = evaluate.clip_tags(tag_rows, vocab)
-        exclusive, labels = evaluate.tag_reports(
-            predicted, rows, vocab, file_column, tags_column, sep
+        _print_tag_report(
+            variant, predicted, rows, vocab, file_column, tags_column, sep
         )
-        typer.echo(f"\n{variant}")
-        typer.echo(
-            f"  {'group':<10} {'clips':>5} {'tagged':>7} {'accuracy':>9}  "
-            "other values (e.g. na): left untagged"
-        )
-        for r in exclusive:
-            other = f"{r.other_abstained}/{r.other}" if r.other else "-"
-            typer.echo(
-                f"  {r.group:<10} {r.labelled:>5} {r.coverage:>7.0%} "
-                f"{r.accuracy:>9.0%}  {other}"
-            )
-        if labels:
-            typer.echo(
-                f"  {'label':<10} {'precision':>9} {'recall':>7} {'F1':>5}  "
-                f"(vs '{tags_column}')"
-            )
-            for r in sorted(labels, key=lambda r: -r.f1):
-                typer.echo(
-                    f"  {r.label:<10} {r.precision:>9.2f} {r.recall:>7.2f} {r.f1:>5.2f}"
-                )
-            macro = sum(r.f1 for r in labels) / len(labels)
-            typer.echo(f"  {'mean F1':<10} {'':>9} {'':>7} {macro:>5.2f}")
         _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep)
+    for cset in store.caption_sets(conn):
+        predicted = captions.clip_predictions(store.caption_rows(conn, cset["name"]))
+        for clip in predicted.values():  # content labels go to every independent group
+            for g in vocab.groups:
+                if not g.exclusive:
+                    clip[g.name] = clip["content"]
+        _print_tag_report(
+            f"captions: {cset['name']} (keyframes vote; no probabilities, so no sweep)",
+            predicted,
+            rows,
+            vocab,
+            file_column,
+            tags_column,
+            sep,
+        )
     if untagged:
         typer.echo(
             "\nnot tagged, so not evaluated: "
             f"{', '.join(embed.describe_variant(v) for v in untagged)} "
             "(index that model and crop to include it)"
         )
+
+
+def _print_tag_report(title, predicted, rows, vocab, file_column, tags_column, sep):
+    exclusive, labels = evaluate.tag_reports(
+        predicted, rows, vocab, file_column, tags_column, sep
+    )
+    typer.echo(f"\n{title}")
+    typer.echo(
+        f"  {'group':<10} {'clips':>5} {'tagged':>7} {'accuracy':>9}  "
+        "other values (e.g. na): left untagged"
+    )
+    for r in exclusive:
+        other = f"{r.other_abstained}/{r.other}" if r.other else "-"
+        typer.echo(
+            f"  {r.group:<10} {r.labelled:>5} {r.coverage:>7.0%} "
+            f"{r.accuracy:>9.0%}  {other}"
+        )
+    if labels:
+        typer.echo(
+            f"  {'label':<10} {'precision':>9} {'recall':>7} {'F1':>5}  "
+            f"(vs '{tags_column}')"
+        )
+        for r in sorted(labels, key=lambda r: -r.f1):
+            typer.echo(
+                f"  {r.label:<10} {r.precision:>9.2f} {r.recall:>7.2f} {r.f1:>5.2f}"
+            )
+        macro = sum(r.f1 for r in labels) / len(labels)
+        typer.echo(f"  {'mean F1':<10} {'':>9} {'':>7} {macro:>5.2f}")
 
 
 def _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep):
