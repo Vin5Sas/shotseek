@@ -278,3 +278,88 @@ def test_evaluate_tags_reports_caption_sets(project):
     assert report.exit_code == 0, report.output
     section = report.output.split("captions: fake-vlm")[1]
     assert "time" in section and "water" in section and "sky" in section
+
+
+def _import_set(project, name, answers_by_clip, only=None):
+    import json as _json
+
+    out = project / f"jobs_{name}"
+    runner.invoke(app, ["captions", "export", str(out)])
+    jobs = [_json.loads(x) for x in (out / "jobs.jsonl").read_text().splitlines()]
+    lines = [
+        _json.dumps({"key": j["key"], **answers_by_clip[j["clip"]]})
+        for j in jobs
+        if only is None or j["clip"] in only
+    ]
+    results = project / f"{name}.jsonl"
+    results.write_text("\n".join(lines) + "\n")
+    res = runner.invoke(app, ["captions", "import", str(results), "--name", name])
+    assert res.exit_code == 0, res.output
+
+
+ANSWERS = {
+    "beach.mp4": {
+        "caption": "A beach at night with a bonfire.",
+        "time_of_day": "night",
+        "location": "exterior",
+        "shot_size": "wide",
+        "subjects": ["fire", "sand"],
+    },
+    "forest.mp4": {
+        "caption": "A forest by day.",
+        "time_of_day": "day",
+        "location": "exterior",
+        "shot_size": "wide",
+        "subjects": ["tree"],
+    },
+}
+
+
+def test_tag_source_defaults_to_the_only_caption_set(project):
+    runner.invoke(app, ["index"])
+    _import_set(project, "vlm", ANSWERS)
+    res = runner.invoke(app, ["search", "anything", "--tag", "night"])
+    assert res.exit_code == 0, res.output
+    assert "tags: night (from captions vlm)" in res.output
+    assert "beach.mp4" in res.output and "forest.mp4" not in res.output
+
+    clip = runner.invoke(
+        app, ["search", "anything", "--tag", "ext", "--tag-source", "clip"]
+    )
+    assert "(from CLIP" in clip.output
+
+    bad = runner.invoke(app, ["search", "x", "--tag", "night", "--tag-source", "nope"])
+    assert bad.exit_code == 1 and "choose from: clip, vlm" in bad.output
+    vlm_only = runner.invoke(
+        app, ["search", "x", "--tag", "flower", "--tag-source", "clip"]
+    )
+    assert vlm_only.exit_code == 0  # flower is in CLIP's vocabulary too
+    unknown = runner.invoke(app, ["search", "x", "--tag", "moonlight"])
+    assert unknown.exit_code == 1 and "for captions vlm" in unknown.output
+
+
+def test_two_caption_sets_fall_back_to_clip_and_gaps_are_reported(project):
+    runner.invoke(app, ["index"])
+    _import_set(project, "one", ANSWERS)
+    _import_set(project, "two", ANSWERS, only={"forest.mp4"})
+    both = runner.invoke(app, ["search", "x", "--tag", "ext"])
+    assert "(from CLIP" in both.output  # several sets: no guessing
+    gap = runner.invoke(app, ["search", "x", "--tag", "day", "--tag-source", "two"])
+    assert gap.exit_code == 0, gap.output
+    assert "note: 1 shot without 'two' captions" in gap.output
+
+
+def test_dropping_a_caption_set_removes_its_tags(project):
+    from shotseek import store as _store
+
+    runner.invoke(app, ["index"])
+    _import_set(project, "vlm", ANSWERS)
+    runner.invoke(app, ["search", "x", "--tag", "night"])  # tags computed
+    conn = _store.connect(config.INDEX_DIR / "raw" / _store.DB_NAME)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM tags WHERE model = 'captions:vlm'"
+    ).fetchone()[0]
+    assert runner.invoke(app, ["captions", "drop", "vlm", "--yes"]).exit_code == 0
+    assert not conn.execute(
+        "SELECT COUNT(*) FROM tags WHERE model = 'captions:vlm'"
+    ).fetchone()[0]

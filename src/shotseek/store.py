@@ -808,6 +808,8 @@ def write_captions(
                 for kid, a in answers.items()
             ],
         )
+        # Its tags no longer match: forget their state so they are recomputed.
+        conn.execute("DELETE FROM meta WHERE key = ?", (f"tags:captions:{name}",))
 
 
 def caption_sets(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -829,6 +831,9 @@ def drop_captions(conn: sqlite3.Connection, name: str) -> int:
         deleted = conn.execute(
             "DELETE FROM caption_sets WHERE name = ?", (name,)
         ).rowcount
+        model = f"captions:{name}"  # its tags (see captions.tags_model) go with it
+        conn.execute("DELETE FROM tags WHERE model = ?", (model,))
+        conn.execute("DELETE FROM meta WHERE key = ?", (f"tags:{model}",))
     if not deleted:
         raise StoreError(f"no caption set named {name!r}")
     conn.execute("VACUUM")
@@ -844,3 +849,23 @@ def caption_rows(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
         "WHERE cap.name = ? ORDER BY c.path, k.shot_index, k.k",
         (name,),
     ).fetchall()
+
+
+def caption_shot_rows(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
+    """A caption set's answers with the clip and shot of each keyframe."""
+    return conn.execute(
+        "SELECT k.clip_id, k.shot_index, cap.caption, cap.time_of_day, cap.location, "
+        "cap.shot_size, cap.subjects FROM captions cap "
+        "JOIN keyframes k ON k.id = cap.keyframe_id WHERE cap.name = ?",
+        (name,),
+    ).fetchall()
+
+
+def shots_without_captions(conn: sqlite3.Connection, name: str) -> int:
+    """Shots none of whose keyframes has a caption in this set."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM shots s WHERE NOT EXISTS ("
+        "  SELECT 1 FROM captions cap JOIN keyframes k ON k.id = cap.keyframe_id"
+        "  WHERE cap.name = ? AND k.clip_id = s.clip_id AND k.shot_index = s.shot_index)",
+        (name,),
+    ).fetchone()[0]

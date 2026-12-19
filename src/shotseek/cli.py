@@ -644,6 +644,40 @@ def _update_tags(conn, variant: str, embedder_factory) -> tuple[bool, int]:
     return True, len({(r.clip_id, r.shot_index) for r in rows})
 
 
+def _ensure_caption_tags(conn, name: str) -> None:
+    """(Re)compute a caption set's tags if its captions changed since last time."""
+    s = {r["name"]: r for r in store.caption_sets(conn)}[name]
+    state = f"{s['prompt_digest']}:{s['imported_at']}:{s['keyframes']}"
+    model = captions.tags_model(name)
+    if store.tags_state(conn, model) != state:
+        rows = store.caption_shot_rows(conn, name)
+        store.write_tags(conn, model, captions.shot_tags(rows), state)
+
+
+def _tag_source(conn, variant: str, requested: str | None):
+    """Pick where --tag looks. Returns (description, tags model, known labels, note)."""
+    sets = [r["name"] for r in store.caption_sets(conn)]
+    source = requested or (sets[0] if len(sets) == 1 else "clip")
+    if source == "clip":
+        if store.tags_state(conn, variant) is None:
+            raise store.StoreError("no tags yet; run 'shotseek index' first")
+        known = tags.load_vocabulary(config.TAGS).label_group()
+        return f"CLIP {embed.describe_variant(variant)}", variant, known, None
+    if source not in sets:
+        options = ", ".join(["clip", *sets])
+        raise store.StoreError(f"unknown tag source {source!r}; choose from: {options}")
+    _ensure_caption_tags(conn, source)
+    missing = store.shots_without_captions(conn, source)
+    note = None
+    if missing:
+        note = (
+            f"note: {missing} shot{'s' if missing != 1 else ''} without '{source}' "
+            "captions can't match --tag; to caption them: shotseek captions export "
+            f"--missing-only --name {source}"
+        )
+    return f"captions {source}", captions.tags_model(source), captions.TAG_LABELS, note
+
+
 def _search_model(conn, collection: str, model: str | None, crop: str | None) -> str:
     """The stored variant to search.
 
@@ -724,6 +758,14 @@ def search_cmd(
         bool,
         typer.Option("--keep-example", help="Keep the --like examples in the results."),
     ] = False,
+    tag_source: Annotated[
+        str | None,
+        typer.Option(
+            "--tag-source",
+            help="Where --tag looks: 'clip' or a caption set name "
+            "(default: the collection's only caption set, else clip).",
+        ),
+    ] = None,
     not_mode: Annotated[
         str, typer.Option("--not-mode", hidden=True)
     ] = query.DEFAULT_NEGATIVE_MODE,
@@ -756,16 +798,17 @@ def search_cmd(
         allowed = None
         if tag_filter:
             wanted_tags = [t.strip().lower() for t in tag_filter if t.strip()]
-            known = tags.load_vocabulary(config.TAGS).label_group()
+            source, tag_model, known, note = _tag_source(conn, variant, tag_source)
             unknown = [t for t in wanted_tags if t not in known]
             if unknown:
                 raise store.StoreError(
-                    f"unknown tag(s) {', '.join(unknown)}; known: {', '.join(known)}"
+                    f"unknown tag(s) {', '.join(unknown)} for {source}; "
+                    f"known: {', '.join(known)}"
                 )
-            if store.tags_state(conn, variant) is None:
-                raise store.StoreError("no tags yet; run 'shotseek index' first")
-            allowed = store.keyframes_with_tags(conn, variant, wanted_tags)
-            summary += " | tags: " + ", ".join(wanted_tags)
+            allowed = store.keyframes_with_tags(conn, tag_model, wanted_tags)
+            summary += f" | tags: {', '.join(wanted_tags)} (from {source})"
+            if note:
+                typer.echo(note)
         typer.echo(summary)
         t0 = time.perf_counter()
         parts = []
@@ -1270,6 +1313,7 @@ def captions_import(
                 results.name,
                 {ids[k]: a for k, a in report.accepted.items()},
             )
+            _ensure_caption_tags(conn, name)
     except (store.StoreError, captions.CaptionError, captions.InvalidLine) as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None

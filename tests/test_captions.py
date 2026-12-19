@@ -255,3 +255,27 @@ def test_keyframes_vote_per_clip():
     assert out["b.mp4"]["time"] is None
     assert out["c.mp4"]["time"] is None  # cannot_tell won: abstain
     assert out["c.mp4"]["location"] is None  # tie between cannot_tell and interior
+
+
+def test_shot_tags_follow_the_keyframe_vote():
+    rows = [
+        {
+            **_row("a.mp4", time="night", caption="a bonfire"),
+            "clip_id": "a",
+            "shot_index": 1,
+        },
+        {**_row("a.mp4", time="night"), "clip_id": "a", "shot_index": 1},
+        {
+            **_row("a.mp4", time="day", subjects=["dog"]),
+            "clip_id": "a",
+            "shot_index": 1,
+        },
+    ]
+    got = {(t.group, t.label): t for t in captions.shot_tags(rows)}
+    assert got[("time", "night")].assigned and got[("time", "night")].prob == 2 / 3
+    assert not got[("time", "day")].assigned
+    assert got[("content", "fire")].assigned and got[("content", "animal")].assigned
+    assert (
+        not got[("content", "person")].assigned and got[("content", "person")].prob == 0
+    )
+    assert set(captions.TAG_LABELS) >= {"night", "int", "ms", "fire", "person"}

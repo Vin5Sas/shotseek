@@ -22,6 +22,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from shotseek import tags
+
 PROMPT_VERSION = 2
 
 TIME = ("day", "night", "twilight", "cannot_tell")
@@ -350,6 +352,47 @@ def content_labels(caption: str, subjects: list[str]) -> set[str]:
     return {label for label, vocab in CONTENT_WORDS.items() if words & vocab}
 
 
+def tags_model(name: str) -> str:
+    """Where a caption set's tags are stored, next to CLIP's ("captions:qwen3.5-4b")."""
+    return f"captions:{name}"
+
+
+# Every label a caption set can produce, and its group (for validating --tag).
+TAG_LABELS = {
+    **{
+        code: group
+        for group, (_, codes) in EXCLUSIVE_FIELDS.items()
+        for code in codes.values()
+    },
+    **dict.fromkeys(CONTENT_WORDS, "content"),
+}
+
+
+def _winner(counter: Counter) -> str | None:
+    """Most common answer; None for a tie or when cannot_tell (None) wins."""
+    ranked = counter.most_common(2)
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None
+    return ranked[0][0]
+
+
+def _votes(rows, key) -> tuple[dict, dict, dict]:
+    """Group keyframe answers by `key`: exclusive votes, content counts, keyframe counts."""
+    votes: dict = {}
+    content: dict = {}
+    counts: Counter = Counter()
+    for r in rows:
+        k = key(r)
+        counts[k] += 1
+        for group, (column, codes) in EXCLUSIVE_FIELDS.items():
+            votes.setdefault(k, {}).setdefault(group, Counter())[
+                codes.get(r[column])
+            ] += 1
+        found = content_labels(r["caption"], json.loads(r["subjects"]))
+        content.setdefault(k, Counter()).update(found)
+    return votes, content, counts
+
+
 def clip_predictions(rows) -> dict[str, dict]:
     """Per clip path: exclusive group -> label (or None to abstain), "content" -> labels.
 
@@ -357,21 +400,36 @@ def clip_predictions(rows) -> dict[str, dict]:
     keyframes; a tie, or cannot_tell winning, means no tag. A content label counts if
     any keyframe mentions it.
     """
-    votes: dict[str, dict[str, Counter]] = {}
-    content: dict[str, set[str]] = {}
-    for r in rows:
-        path = r["path"]
-        for group, (column, codes) in EXCLUSIVE_FIELDS.items():
-            votes.setdefault(path, {}).setdefault(group, Counter())[
-                codes.get(r[column])
-            ] += 1
-        subjects = json.loads(r["subjects"])
-        content.setdefault(path, set()).update(content_labels(r["caption"], subjects))
+    votes, content, _ = _votes(rows, lambda r: r["path"])
     out: dict[str, dict] = {}
     for path, groups in votes.items():
-        out[path] = {"content": content[path]}
+        out[path] = {"content": set(content[path])}
         for group, counter in groups.items():
-            ranked = counter.most_common(2)
-            tie = len(ranked) > 1 and ranked[0][1] == ranked[1][1]
-            out[path][group] = None if tie else ranked[0][0]
+            out[path][group] = _winner(counter)
+    return out
+
+
+def shot_tags(rows) -> list[tags.ShotTag]:
+    """Per shot tags from its keyframes' answers, in the same form as CLIP's tags.
+
+    prob is the share of the shot's keyframes that gave the answer (or mentioned the
+    content label); assigned follows the same vote as clip_predictions.
+    """
+    votes, content, counts = _votes(rows, lambda r: (r["clip_id"], r["shot_index"]))
+    out = []
+    for (clip_id, shot), groups in votes.items():
+        n = counts[(clip_id, shot)]
+        for group, counter in groups.items():
+            win = _winner(counter)
+            for code in EXCLUSIVE_FIELDS[group][1].values():
+                out.append(
+                    tags.ShotTag(
+                        clip_id, shot, group, code, counter[code] / n, code == win
+                    )
+                )
+        for label in CONTENT_WORDS:
+            hits = content[(clip_id, shot)][label]
+            out.append(
+                tags.ShotTag(clip_id, shot, "content", label, hits / n, hits > 0)
+            )
     return out
