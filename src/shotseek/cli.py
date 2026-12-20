@@ -2,6 +2,7 @@
 
 import csv
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from shotseek import (
     evaluate,
     ingest,
     keyframes,
+    library,
     manifest,
     media,
     probe,
@@ -51,9 +53,20 @@ _PACKAGES = {
 
 @app.callback()
 def _root(
+    ctx: typer.Context,
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Debug logging."),
 ) -> None:
     setup_logging(verbose)
+    if ctx.invoked_subcommand == "config":
+        return  # `config` reports warnings and problems itself
+    for warning in config.WARNINGS:
+        log.warning("%s", warning)
+    problems = [*config.PROBLEMS, *_setting_problems()]
+    if problems:
+        for problem in problems:
+            log.error("%s", problem)
+        log.error("fix the settings file, or check it with 'shotseek config'")
+        raise typer.Exit(code=1)
 
 
 def _pkg_version(name: str) -> str | None:
@@ -125,15 +138,17 @@ def doctor() -> None:
     typer.echo("Paths")
     for label, path in (
         ("root", config.ROOT),
+        ("settings file", config.CONFIG_FILE),
         ("data", config.DATA_DIR),
         ("raw clips", config.RAW_DIR),
         ("HF_HOME", config.HF_HOME),
         ("manifest", config.MANIFEST),
     ):
         exists = path.exists()
+        absent = "  (none; optional)" if label == "settings file" else "  (missing)"
         _row(
             label,
-            f"{path}" + ("" if exists else "  (missing)"),
+            f"{path}" + ("" if exists else absent),
             ok=exists or label != "root",
         )
 
@@ -448,7 +463,8 @@ def ingest_cmd(
         str | None,
         typer.Option(
             "--collection",
-            help="Name for this set of clips (default: the folder name).",
+            help="Collection name. A registered collection uses its folder; otherwise "
+            "the name for this set of clips (default: the folder name).",
         ),
     ] = None,
     threshold: Annotated[
@@ -496,11 +512,14 @@ def ingest_cmd(
     ] = False,
 ) -> None:
     """Probe, detect shots and save keyframes for a folder; write the shot tables. Incremental."""
-    media_dir = (media_dir or config.RAW_DIR).resolve()
+    try:
+        media_dir, name = _ingest_target(media_dir, collection)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
     if not media_dir.is_dir():
         log.error("clips folder not found: %s", media_dir)
         raise typer.Exit(code=1)
-    name = collection or media_dir.name
     out_dir = config.INGEST_DIR / name
     settings = ingest.IngestSettings(
         detection=shots.ShotSettings(
@@ -533,8 +552,46 @@ def ingest_cmd(
         raise typer.Exit(code=1)
 
 
+def _collection(name: str | None) -> str:
+    try:
+        return library.resolve(name)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+
+
+def _ingest_target(media_dir: Path | None, collection: str | None) -> tuple[Path, str]:
+    """Folder and collection name for ingest, using the registry when it applies."""
+    entries = library.load()
+    if collection:
+        library.check_folder_name(collection)
+    if collection and collection in entries:
+        registered = entries[collection].resolve()
+        if media_dir and media_dir.resolve() != registered:
+            raise library.LibraryError(
+                f"collection {collection!r} is registered for {registered}, "
+                f"not {media_dir.resolve()}"
+            )
+        return registered, collection
+    if media_dir is None and collection is None:
+        default = library.default_collection()
+        if default in entries:
+            return entries[default].resolve(), default
+    folder = (media_dir or config.RAW_DIR).resolve()
+    for name, path in entries.items():
+        if path.resolve() == folder:
+            if collection and collection != name:
+                raise library.LibraryError(
+                    f"{folder} is registered as {name!r}; use --collection {name}"
+                )
+            return folder, name
+    return folder, collection or folder.name
+
+
 _COLLECTION = typer.Option(
-    "--collection", help="Ingested collection to use (default: raw, i.e. data/raw)."
+    "--collection",
+    help="Collection to use. Default: $SHOTSEEK_COLLECTION or the settings file, else "
+    "the only registered collection, else raw (data/raw).",
 )
 _MODEL = typer.Option(
     "--model",
@@ -564,18 +621,20 @@ def _open_db(collection: str):
 
 @app.command(name="index")
 def index_cmd(
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     model: Annotated[str | None, _MODEL] = None,
     weights: Annotated[Path | None, _WEIGHTS] = None,
     batch: Annotated[
         int, typer.Option("--batch", min=1, max=512, help="Images per model call.")
     ] = 32,
-    crop: Annotated[str, _CROP] = embed.DEFAULT_CROP,
+    crop: Annotated[str | None, _CROP] = None,
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
     """Embed a collection's keyframes and build its search index. Incremental."""
+    collection = _collection(collection)
     t0 = time.time()
     model = model or config.MODEL or embed.DEFAULT_MODEL
+    crop = crop or config.CROP or embed.DEFAULT_CROP
     try:
         spec = embed.get_spec(model)
         variant = embed.variant_name(model, crop)
@@ -657,6 +716,10 @@ def _ensure_caption_tags(conn, name: str) -> None:
 def _tag_source(conn, variant: str, requested: str | None):
     """Pick where --tag looks. Returns (description, tags model, known labels, note)."""
     sets = [r["name"] for r in store.caption_sets(conn)]
+    origin = ""
+    if not requested and config.TAG_SOURCE:
+        requested = config.TAG_SOURCE
+        origin = f" (set in {config.SOURCES['search.tag_source'][1]})"
     source = requested or (sets[0] if len(sets) == 1 else "clip")
     if source == "clip":
         if store.tags_state(conn, variant) is None:
@@ -665,7 +728,9 @@ def _tag_source(conn, variant: str, requested: str | None):
         return f"CLIP {embed.describe_variant(variant)}", variant, known, None
     if source not in sets:
         options = ", ".join(["clip", *sets])
-        raise store.StoreError(f"unknown tag source {source!r}; choose from: {options}")
+        raise store.StoreError(
+            f"unknown tag source {source!r}{origin}; choose from: {options}"
+        )
     _ensure_caption_tags(conn, source)
     missing = store.shots_without_captions(conn, source)
     note = None
@@ -727,6 +792,7 @@ def _search_model(conn, collection: str, model: str | None, crop: str | None) ->
     Without a model: the indexed variants, narrowed to --crop if given, else to the
     default crop when any exist; exactly one left is used, several ask for --model.
     """
+    crop = crop or config.CROP
     if model or config.MODEL:
         return embed.variant_name(model or config.MODEL, crop or embed.DEFAULT_CROP)
     indexed = store.indexed_models(conn)
@@ -762,7 +828,16 @@ def search_cmd(
             help='What to look for, in plain words. "-word" or -"a phrase" excludes.'
         ),
     ] = "",
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collections: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--collection",
+            help="Collection(s) to search (repeatable). Default: as for other commands.",
+        ),
+    ] = None,
+    all_collections: Annotated[
+        bool, typer.Option("--all", help="Search every indexed collection.")
+    ] = False,
     model: Annotated[str | None, _MODEL] = None,
     weights: Annotated[Path | None, _WEIGHTS] = None,
     top: Annotated[
@@ -830,18 +905,36 @@ def search_cmd(
     compact: Annotated[bool, _COMPACT] = False,
 ) -> None:
     """Find shots by description, example images and/or similar results."""
+    if all_collections and collections:
+        log.error("use --all or --collection, not both")
+        raise typer.Exit(code=1)
+    names = (
+        library.indexed()
+        if all_collections
+        else [_collection(c) for c in dict.fromkeys(collections or [None])]
+    )
     try:
-        if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
+        if not names:
+            raise store.StoreError("no indexed collections; run 'shotseek index' first")
+        opened = []  # (name, connection, index folder, variant)
+        for name in names:
+            if not (config.INDEX_DIR / name / store.DB_NAME).is_file():
+                raise store.StoreError(
+                    f"no index for collection '{name}'; run 'shotseek index' first"
+                )
+            conn, index_dir = _open_db(name)
+            variant = _search_model(conn, name, model, crop)
+            store.model_info(conn, variant)  # fails early if never indexed
+            opened.append((name, conn, index_dir, variant))
+        variants = {o[3] for o in opened}
+        if len(variants) > 1:
+            listing = ", ".join(f"{o[0]}: {o[3]}" for o in opened)
             raise store.StoreError(
-                f"no index for collection '{collection}'; run 'shotseek index' first"
+                f"collections are indexed differently ({listing}); scores are only "
+                "comparable within one model and crop: choose them with --model/--crop"
             )
-        conn, index_dir = _open_db(collection)
-        variant = _search_model(conn, collection, model, crop)
+        variant = opened[0][3]
         model, crop = embed.split_variant(variant)
-        store.model_info(conn, variant)  # fails early if never indexed
-        index = store.open_index(
-            conn, index_dir, variant, "float16" if compact else "float32"
-        )
         parsed = query.parse_query(text, exclude or [])
         images, likes = images or [], [query.parse_like(v) for v in likes or []]
         if not (parsed.describe or images or likes):
@@ -851,25 +944,37 @@ def search_cmd(
         summary = parsed.summary()
         if images or likes:
             summary += f" | like: {len(images)} image(s), {len(likes)} result(s)"
-        allowed = None
+        allowed = {}
         if tag_filter:
             wanted_tags = [t.strip().lower() for t in tag_filter if t.strip()]
-            source, tag_model, known, note = _tag_source(conn, variant, tag_source)
-            unknown = [t for t in wanted_tags if t not in known]
-            if unknown:
-                raise store.StoreError(
-                    f"unknown tag(s) {', '.join(unknown)} for {source}; "
-                    f"known: {', '.join(known)}"
-                )
-            allowed = store.keyframes_with_tags(conn, tag_model, wanted_tags)
-            summary += f" | tags: {', '.join(wanted_tags)} (from {source})"
-            if note:
-                typer.echo(note)
+            described = []
+            for name, conn, _, _ in opened:
+                source, tag_model, known, note = _tag_source(conn, variant, tag_source)
+                unknown = [t for t in wanted_tags if t not in known]
+                if unknown:
+                    raise store.StoreError(
+                        f"unknown tag(s) {', '.join(unknown)} for {source}; "
+                        f"known: {', '.join(known)}"
+                    )
+                allowed[name] = store.keyframes_with_tags(conn, tag_model, wanted_tags)
+                described.append(source)
+                if note:
+                    typer.echo(note if len(opened) == 1 else f"{name}: {note}")
+            summary += (
+                f" | tags: {', '.join(wanted_tags)} "
+                f"(from {', '.join(dict.fromkeys(described))})"
+            )
+        if len(opened) > 1:
+            summary += f" | collections: {', '.join(names)}"
         typer.echo(summary)
         t0 = time.perf_counter()
         parts = []
         for path, shot in likes:  # stored vectors: no model needed
-            stored = store.shot_vectors(conn, variant, path, shot)
+            stored = []
+            for _, conn, _, _ in opened:
+                stored = store.shot_vectors(conn, variant, path, shot)
+                if len(stored):
+                    break
             if not len(stored):
                 raise store.StoreError(f"--like {path}: no such clip or shot indexed")
             parts.append(query.combine(stored))
@@ -891,43 +996,69 @@ def search_cmd(
             if parsed.exclude
             else None
         )
-        fused_with = None
-        if with_captions:
-            if not parsed.describe:
-                raise store.StoreError("--with-captions needs words to search for")
-            fused_with = _caption_set(conn, caption_set)
-            summary_note = f"captions: {fused_with} (merged with CLIP by rank, RRF)"
-            typer.echo(summary_note)
-        hits = store.search(
-            conn,
-            index,
-            query.combine(parts),
-            # all shots when merging: a shot can rank low for CLIP and high by caption
-            top_shots=store.shot_count(conn) if fused_with else top + len(likes) * 50,
-            negatives=unwanted,
-            negative_weight=not_weight,
-            negative_mode=not_mode,
-            allowed=allowed,
-        )
-        if not keep_example:
-            hits = [h for h in hits if not _is_liked(h, likes)]
-        if fused_with:
-            hits = _fuse_with_captions(
-                conn, hits, fused_with, parsed.describe, parsed.exclude, allowed
+        if with_captions and not parsed.describe:
+            raise store.StoreError("--with-captions needs words to search for")
+        qvec = query.combine(parts)
+        hits, keyframes_total, fused_sets = [], 0, []
+        for name, conn, index_dir, _ in opened:
+            index = store.open_index(
+                conn, index_dir, variant, "float16" if compact else "float32"
             )
-        hits = hits[:top]
+            keyframes_total += index.size
+            fused_with = _caption_set(conn, caption_set) if with_captions else None
+            found = store.search(
+                conn,
+                index,
+                qvec,
+                # all shots when merging: a shot can rank low for CLIP, high by caption
+                top_shots=store.shot_count(conn)
+                if fused_with
+                else top + len(likes) * 50,
+                negatives=unwanted,
+                negative_weight=not_weight,
+                negative_mode=not_mode,
+                allowed=allowed.get(name),
+            )
+            if not keep_example:
+                found = [h for h in found if not _is_liked(h, likes)]
+            if fused_with:
+                fused_sets.append(fused_with)
+                found = _fuse_with_captions(
+                    conn,
+                    found,
+                    fused_with,
+                    parsed.describe,
+                    parsed.exclude,
+                    allowed.get(name),
+                )
+            hits += [{**h, "collection": name} for h in found[:top]]
+        if fused_sets:
+            typer.echo(
+                f"captions: {', '.join(dict.fromkeys(fused_sets))} "
+                "(merged with CLIP by rank, RRF)"
+            )
+        hits = sorted(hits, key=lambda h: -h["score"])[:top]
         elapsed_ms = (time.perf_counter() - t0) * 1000
-    except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
+    except (
+        store.StoreError,
+        embed.EmbedError,
+        tags.TagError,
+        library.LibraryError,
+    ) as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
     if not hits:
         typer.echo("no results (empty collection, or no shot has all the tags)")
         return
-    width = max(len(h["path"]) for h in hits)
+    several = len(opened) > 1
+    label = {
+        id(h): (f"{h['collection']}/" if several else "") + h["path"] for h in hits
+    }
+    width = max(len(v) for v in label.values())
     for rank, h in enumerate(hits, start=1):
         line = (
-            f"{rank:>3}. {h['score']:.3f}  {h['path']:<{width}}  shot {h['shot_index']:<3} "
-            f"{h['start_tc']} - {h['end_tc']}"
+            f"{rank:>3}. {h['score']:.3f}  {label[id(h)]:<{width}}  "
+            f"shot {h['shot_index']:<3} {h['start_tc']} - {h['end_tc']}"
         )
         if "clip_rank" in h:  # merged: show where each method placed it
             ranks = (
@@ -939,13 +1070,13 @@ def search_cmd(
             )
         typer.echo(line)
     typer.echo(
-        f"\n{len(hits)} shots from {index.size} keyframes in {elapsed_ms:.0f} ms"
+        f"\n{len(hits)} shots from {keyframes_total} keyframes in {elapsed_ms:.0f} ms"
     )
 
 
 @app.command(name="evaluate")
 def evaluate_cmd(
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     models: Annotated[
         list[str] | None,
         typer.Option(
@@ -1005,6 +1136,7 @@ def evaluate_cmd(
     ] = None,
 ) -> None:
     """Measure how well descriptions find their clips (Recall@K, MRR) per variant."""
+    collection = _collection(collection)
     try:
         if not (config.INDEX_DIR / collection / store.DB_NAME).is_file():
             raise store.StoreError(
@@ -1257,7 +1389,7 @@ def _print_sweep(tag_rows, rows, vocab, file_column, tags_column, sep):
 
 @app.command(name="tags")
 def tags_cmd(
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     model: Annotated[str | None, _MODEL] = None,
     crop: Annotated[str | None, _CROP] = None,
     init: Annotated[
@@ -1271,6 +1403,7 @@ def tags_cmd(
     ] = False,
 ) -> None:
     """Show each shot's auto-tags, or write an editable tag vocabulary (--init)."""
+    collection = _collection(collection)
     if init:
         path = config.TAGS
         if path.exists() and not force:
@@ -1327,7 +1460,7 @@ def captions_export(
             help="Folder to write (default: data/caption_jobs/<collection>)."
         ),
     ] = None,
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     missing_only: Annotated[
         bool,
         typer.Option(
@@ -1339,6 +1472,7 @@ def captions_export(
     ] = None,
 ) -> None:
     """Write the keyframes to caption, with the prompt, schema and instructions."""
+    collection = _collection(collection)
     try:
         if missing_only and not name:
             raise captions.CaptionError(
@@ -1383,7 +1517,7 @@ def captions_import(
         str | None,
         typer.Option("--name", help="Name for this caption set, e.g. qwen3.5-4b."),
     ] = None,
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     note: Annotated[
         str,
         typer.Option("--note", help="Optional description, e.g. model and settings."),
@@ -1393,6 +1527,7 @@ def captions_import(
     ] = False,
 ) -> None:
     """Check a results file line by line and store the valid captions."""
+    collection = _collection(collection)
     try:
         if not name:
             raise captions.CaptionError(
@@ -1443,8 +1578,9 @@ def captions_import(
 
 
 @captions_app.command(name="list")
-def captions_list(collection: Annotated[str, _COLLECTION] = "raw") -> None:
+def captions_list(collection: Annotated[str | None, _COLLECTION] = None) -> None:
     """Show the caption sets stored for a collection."""
+    collection = _collection(collection)
     try:
         conn = _synced_db(collection)
         sets = store.caption_sets(conn)
@@ -1468,12 +1604,13 @@ def captions_list(collection: Annotated[str, _COLLECTION] = "raw") -> None:
 @captions_app.command(name="drop")
 def captions_drop(
     name: Annotated[str, typer.Argument(help="Caption set to delete.")],
-    collection: Annotated[str, _COLLECTION] = "raw",
+    collection: Annotated[str | None, _COLLECTION] = None,
     yes: Annotated[
         bool, typer.Option("--yes", help="Do not ask for confirmation.")
     ] = False,
 ) -> None:
     """Delete a caption set and give its space back to the disk."""
+    collection = _collection(collection)
     if not yes and not typer.confirm(
         f"Delete caption set '{name}' from '{collection}'?"
     ):
@@ -1589,6 +1726,168 @@ def _evaluate_holdout(
         typer.echo(
             "  (captions: BM25 score, 0 = no caption shares a word with the query)"
         )
+
+
+# --- settings ----------------------------------------------------------------------------
+
+
+def _shown(value) -> str:
+    if value in ("", None):
+        return "(auto)"
+    if isinstance(value, tuple):
+        return ", ".join(value)
+    return str(value)
+
+
+def _setting_problems() -> list[str]:
+    """Values that parse but are not valid choices."""
+    problems = []
+    checks = (
+        ("search.model", embed.MODELS),
+        ("search.crop", embed.CROPS),
+        ("compute.device", config.VALID_DEVICES),
+    )
+    for key, choices in checks:
+        value, source = config.SOURCES[key]
+        if value and value not in choices:
+            problems.append(
+                f"{key} = {value!r} (from {source}) is not one of: {', '.join(choices)}"
+            )
+    return problems
+
+
+@app.command(name="config")
+def config_cmd(
+    init: Annotated[
+        bool, typer.Option("--init", help="Write a commented settings file template.")
+    ] = False,
+) -> None:
+    """Show every setting, its value and where it came from."""
+    path = config.CONFIG_FILE
+    if init:
+        if path.exists():
+            log.error("%s already exists; edit it, or delete it to start over", path)
+            raise typer.Exit(code=1)
+        path.write_text(config.TEMPLATE, encoding="utf-8")
+        typer.echo(
+            f"wrote {path}: every line is commented out; uncomment what you need"
+        )
+        typer.echo(f"to remove it: rm {shlex.quote(str(path))}")
+        return
+    state = (
+        "found" if path.is_file() else "not found; 'shotseek config --init' makes one"
+    )
+    typer.echo(f"settings file: {path} ({state})")
+    typer.echo(
+        "precedence: command-line option > environment variable > settings file > default\n"
+    )
+    rows = [(s.key, *config.SOURCES[s.key]) for s in config.SETTINGS]
+    rows.append(("HF_HOME", *config.SOURCES["HF_HOME"]))
+    width = max(len(r[0]) for r in rows)
+    vwidth = min(60, max(len(_shown(r[1])) for r in rows))
+    for key, value, source in rows:
+        typer.echo(f"  {key:<{width}}  {_shown(value):<{vwidth}}  {source}")
+    typer.echo(
+        "\n(auto): decided per collection, e.g. the only model it is indexed with"
+    )
+    problems = [*config.PROBLEMS, *_setting_problems()]
+    for warning in config.WARNINGS:
+        typer.echo(f"warning: {warning}")
+    for problem in problems:
+        typer.echo(f"problem: {problem}")
+    if problems:
+        raise typer.Exit(code=1)
+
+
+# --- collections ---------------------------------------------------------------------------
+
+collections_app = typer.Typer(
+    help="Name folders of clips once, then use the names everywhere (registry in data/).",
+    no_args_is_help=True,
+)
+app.add_typer(collections_app, name="collections")
+
+
+@collections_app.command(name="add")
+def collections_add(
+    name: Annotated[str, typer.Argument(help="Short name, e.g. stock or projectx.")],
+    folder: Annotated[Path, typer.Argument(help="Folder of clips (read only).")],
+) -> None:
+    """Register a folder of clips under a name. Nothing is read or copied yet."""
+    try:
+        stored = library.add(name, folder)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"registered {name!r} -> {stored}")
+    typer.echo(
+        f"next: shotseek ingest --collection {name} && shotseek index --collection {name}"
+    )
+    typer.echo(f"to undo: shotseek collections remove {name}")
+
+
+@collections_app.command(name="list")
+def collections_list() -> None:
+    """Registered and indexed collections, with their size and models."""
+    try:
+        entries = library.load()
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    names = sorted(set(entries) | set(library.indexed()))
+    if not names:
+        typer.echo("no collections yet: shotseek collections add NAME FOLDER")
+        return
+    default = library.default_collection()
+    rows = []
+    for name in names:
+        clips = shots_n = "-"
+        models = "not indexed"
+        if (config.INDEX_DIR / name / store.DB_NAME).is_file():
+            conn, _ = _open_db(name)
+            clips = str(conn.execute("SELECT COUNT(*) FROM clips").fetchone()[0])
+            shots_n = str(store.shot_count(conn))
+            models = ", ".join(store.indexed_models(conn)) or "no vectors yet"
+            conn.close()
+        if name in entries:
+            folder = str(entries[name])
+            if not entries[name].is_dir():
+                folder += "  (FOLDER NOT FOUND)"
+        else:
+            folder = "(not registered)"
+        mark = "*" if name == default else " "
+        rows.append((mark + name, clips, shots_n, models, folder))
+    widths = [
+        max(len(r[i]) for r in [(" name", "clips", "shots", "models", ""), *rows])
+        for i in range(4)
+    ]
+    head = (" name", "clips", "shots", "models", "folder")
+    for r in [head, *rows]:
+        typer.echo(
+            f"{r[0]:<{widths[0]}}  {r[1]:>{widths[1]}}  {r[2]:>{widths[2]}}  "
+            f"{r[3]:<{widths[3]}}  {r[4]}"
+        )
+    typer.echo("\n* default collection (used when --collection is not given)")
+
+
+@collections_app.command(name="remove")
+def collections_remove(
+    name: Annotated[str, typer.Argument(help="Registered collection to forget.")],
+) -> None:
+    """Forget a collection's name. Clips and cached data are not deleted."""
+    try:
+        folder = library.remove(name)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"removed {name!r} (was {folder}); the clips are untouched")
+    leftovers = [
+        p for p in (config.INGEST_DIR / name, config.INDEX_DIR / name) if p.exists()
+    ]
+    if leftovers:
+        typer.echo("its cached data is kept (searchable as before, re-add to reuse):")
+        for p in leftovers:
+            typer.echo(f"  {p}")
 
 
 if __name__ == "__main__":

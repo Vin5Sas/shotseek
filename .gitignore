@@ -25,3 +25,4 @@ notebooks/scratch*
 !data/demo_manifest.schema.toml
 !data/queries_holdout.csv
 !data/shot_tests_*
+shotseek.toml

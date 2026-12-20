@@ -1,0 +1,172 @@
+"""Collections registry: named folders of clips, kept in data/collections.toml.
+
+The registry is a small TOML file that shotseek writes and you may also edit by hand:
+
+    [collections.stock]
+    path = "/Volumes/Footage/stock"
+
+It is read with tomllib (data only) and written atomically. Registering or removing a
+collection never touches the clips themselves, and removing one keeps its cached data.
+"""
+
+import json
+import os
+import re
+import tempfile
+import tomllib
+from pathlib import Path
+
+from shotseek import config
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_FILE_BYTES = 1_000_000
+HEADER = (
+    "# Collections registered with shotseek: a name and the folder of clips it stands for.\n"
+    "# Managed by `shotseek collections add|remove`; safe to edit by hand.\n"
+    "# Removing an entry never deletes clips or cached data.\n"
+)
+
+
+class LibraryError(Exception):
+    """A registry problem the user can fix (bad name, missing folder, overlap...)."""
+
+
+def check_name(name: str) -> str:
+    if not NAME_RE.match(name):
+        raise LibraryError(
+            f"invalid collection name {name!r}: use letters, digits, '.', '_' or '-' "
+            "(up to 64 characters, starting with a letter or digit)"
+        )
+    return name
+
+
+def load(path: Path | None = None) -> dict[str, Path]:
+    """Registered collections, name -> folder. A missing file means none."""
+    path = path or config.COLLECTIONS_FILE
+    if not path.is_file():
+        return {}
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise LibraryError(f"{path}: too large to be a collections registry")
+    try:
+        with open(path, "rb") as f:
+            doc = tomllib.load(f)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise LibraryError(f"{path}: not valid TOML: {exc}") from None
+    out = {}
+    for name, body in (doc.get("collections") or {}).items():
+        if not isinstance(body, dict) or not isinstance(body.get("path"), str):
+            raise LibraryError(f'{path}: collection {name!r} needs a path = "..." line')
+        out[check_name(name)] = Path(body["path"]).expanduser()
+    return out
+
+
+def _toml_string(text: str) -> str:
+    # JSON string escapes (\" \\ \n \uXXXX ...) are all valid TOML basic-string escapes.
+    return json.dumps(text, ensure_ascii=False)
+
+
+def save(entries: dict[str, Path], path: Path | None = None) -> None:
+    """Write the registry atomically and check that it reads back identically."""
+    path = path or config.COLLECTIONS_FILE
+    lines = [HEADER]
+    for name in sorted(entries):
+        lines.append(
+            f"\n[collections.{check_name(name)}]\npath = {_toml_string(str(entries[name]))}\n"
+        )
+    text = "".join(lines)
+    parsed = tomllib.loads(text).get("collections", {})
+    if {n: b["path"] for n, b in parsed.items()} != {
+        n: str(p) for n, p in entries.items()
+    }:
+        raise LibraryError("internal error: registry did not read back identically")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".collections.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    return child == parent or parent in child.parents
+
+
+def add(name: str, folder: Path) -> Path:
+    """Register a folder under a name; returns the stored absolute path."""
+    check_name(name)
+    folder = folder.expanduser().resolve()
+    if not folder.is_dir():
+        raise LibraryError(f"folder not found: {folder}")
+    data = config.DATA_DIR.resolve()
+    if _inside(folder, data) and not _inside(folder, config.RAW_DIR.resolve()):
+        raise LibraryError(f"{folder} is inside shotseek's own data folder ({data})")
+    entries = load()
+    if name in entries:
+        raise LibraryError(
+            f"collection {name!r} is already registered ({entries[name]}); "
+            f"remove it first to change its folder"
+        )
+    for other, path in entries.items():
+        other_path = path.resolve()
+        if other_path == folder:
+            raise LibraryError(f"{folder} is already registered as {other!r}")
+        if _inside(folder, other_path) or _inside(other_path, folder):
+            raise LibraryError(
+                f"{folder} overlaps collection {other!r} ({other_path}); clips would be "
+                "processed twice. Register separate folders, or use one collection"
+            )
+    entries[name] = folder
+    save(entries)
+    return folder
+
+
+def remove(name: str) -> Path:
+    """Forget a collection; returns the folder it pointed to. Nothing is deleted."""
+    entries = load()
+    if name not in entries:
+        known = ", ".join(sorted(entries)) or "none"
+        raise LibraryError(f"no registered collection {name!r} (registered: {known})")
+    folder = entries.pop(name)
+    save(entries)
+    return folder
+
+
+def indexed() -> list[str]:
+    """Collections that have an index on disk, registered or not."""
+    if not config.INDEX_DIR.is_dir():
+        return []
+    return sorted(
+        p.name for p in config.INDEX_DIR.iterdir() if (p / "shotseek.db").is_file()
+    )
+
+
+def check_folder_name(name: str) -> str:
+    """Any collection name used as a folder under data/: no separators, no '..'."""
+    if not name.strip() or name in (".", "..") or any(c in name for c in "/\\\0"):
+        raise LibraryError(f"invalid collection name {name!r}")
+    return name
+
+
+def resolve(name: str | None) -> str:
+    """The given collection name, or the default; checked to be a plain folder name."""
+    return check_folder_name(name or default_collection())
+
+
+def default_collection() -> str:
+    """The collection used when --collection is not given.
+
+    $SHOTSEEK_COLLECTION or the settings file; else the only registered collection;
+    else the clips folder's name (`raw` for data/raw).
+    """
+    if config.COLLECTION:
+        return config.COLLECTION
+    try:
+        entries = load()
+    except LibraryError:
+        entries = {}
+    if len(entries) == 1:
+        return next(iter(entries))
+    return config.RAW_DIR.name
