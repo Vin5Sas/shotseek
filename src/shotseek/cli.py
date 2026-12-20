@@ -678,6 +678,48 @@ def _tag_source(conn, variant: str, requested: str | None):
     return f"captions {source}", captions.tags_model(source), captions.TAG_LABELS, note
 
 
+def _caption_set(conn, requested: str | None) -> str:
+    """The caption set to use: the requested one, or the collection's only one."""
+    sets = [r["name"] for r in store.caption_sets(conn)]
+    if requested:
+        if requested not in sets:
+            raise store.StoreError(
+                f"no caption set {requested!r}; have: {', '.join(sets) or 'none'}"
+            )
+        return requested
+    if len(sets) == 1:
+        return sets[0]
+    if not sets:
+        raise store.StoreError("no caption sets yet (see 'shotseek captions --help')")
+    raise store.StoreError(
+        f"several caption sets ({', '.join(sets)}): pick one with --caption-set"
+    )
+
+
+def _fuse_with_captions(conn, hits, name, text, exclude, allowed):
+    """Merge CLIP's shot ranking with a caption keyword ranking (Reciprocal Rank Fusion)."""
+    by_key = {(h["clip_id"], h["shot_index"]): h for h in hits}
+    clip_keys = list(by_key)
+    cap_keys = [
+        k
+        for k, _ in captions.rank_shots(
+            store.caption_docs(conn, name), text, exclude, allowed
+        )
+        if k in by_key  # same filters as CLIP (tags, excluded examples)
+    ]
+    clip_pos = {k: i for i, k in enumerate(clip_keys, start=1)}
+    cap_pos = {k: i for i, k in enumerate(cap_keys, start=1)}
+    return [
+        {
+            **by_key[k],
+            "score": score,
+            "clip_rank": clip_pos.get(k),
+            "caption_rank": cap_pos.get(k),
+        }
+        for k, score in captions.fuse(clip_keys, cap_keys)
+    ]
+
+
 def _search_model(conn, collection: str, model: str | None, crop: str | None) -> str:
     """The stored variant to search.
 
@@ -758,6 +800,20 @@ def search_cmd(
         bool,
         typer.Option("--keep-example", help="Keep the --like examples in the results."),
     ] = False,
+    with_captions: Annotated[
+        bool,
+        typer.Option(
+            "--with-captions",
+            help="Also search caption text (keywords) and merge both rankings (RRF).",
+        ),
+    ] = False,
+    caption_set: Annotated[
+        str | None,
+        typer.Option(
+            "--caption-set",
+            help="Caption set for --with-captions (default: the only one).",
+        ),
+    ] = None,
     tag_source: Annotated[
         str | None,
         typer.Option(
@@ -835,11 +891,19 @@ def search_cmd(
             if parsed.exclude
             else None
         )
+        fused_with = None
+        if with_captions:
+            if not parsed.describe:
+                raise store.StoreError("--with-captions needs words to search for")
+            fused_with = _caption_set(conn, caption_set)
+            summary_note = f"captions: {fused_with} (merged with CLIP by rank, RRF)"
+            typer.echo(summary_note)
         hits = store.search(
             conn,
             index,
             query.combine(parts),
-            top_shots=top + len(likes) * 50,  # room for the liked shots we drop
+            # all shots when merging: a shot can rank low for CLIP and high by caption
+            top_shots=store.shot_count(conn) if fused_with else top + len(likes) * 50,
             negatives=unwanted,
             negative_weight=not_weight,
             negative_mode=not_mode,
@@ -847,6 +911,10 @@ def search_cmd(
         )
         if not keep_example:
             hits = [h for h in hits if not _is_liked(h, likes)]
+        if fused_with:
+            hits = _fuse_with_captions(
+                conn, hits, fused_with, parsed.describe, parsed.exclude, allowed
+            )
         hits = hits[:top]
         elapsed_ms = (time.perf_counter() - t0) * 1000
     except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
@@ -857,10 +925,19 @@ def search_cmd(
         return
     width = max(len(h["path"]) for h in hits)
     for rank, h in enumerate(hits, start=1):
-        typer.echo(
+        line = (
             f"{rank:>3}. {h['score']:.3f}  {h['path']:<{width}}  shot {h['shot_index']:<3} "
             f"{h['start_tc']} - {h['end_tc']}"
         )
+        if "clip_rank" in h:  # merged: show where each method placed it
+            ranks = (
+                f"CLIP #{h['clip_rank'] or '-'}, captions #{h['caption_rank'] or '-'}"
+            )
+            line = (
+                line.replace(f"{h['score']:.3f}", f"{h['score']:.4f}", 1)
+                + f"  [{ranks}]"
+            )
+        typer.echo(line)
     typer.echo(
         f"\n{len(hits)} shots from {index.size} keyframes in {elapsed_ms:.0f} ms"
     )
@@ -912,6 +989,20 @@ def evaluate_cmd(
     misses: Annotated[
         bool, typer.Option("--misses", help="List queries not ranked first.")
     ] = False,
+    holdout: Annotated[
+        Path | None,
+        typer.Option(
+            "--holdout",
+            help="CSV of queries with their relevant clips (columns: query, relevant): "
+            "compare CLIP, captions and both merged.",
+        ),
+    ] = None,
+    caption_set: Annotated[
+        str | None,
+        typer.Option(
+            "--caption-set", help="Caption set for --holdout (default: the only one)."
+        ),
+    ] = None,
 ) -> None:
     """Measure how well descriptions find their clips (Recall@K, MRR) per variant."""
     try:
@@ -921,6 +1012,19 @@ def evaluate_cmd(
             )
         conn, index_dir = _open_db(collection)
         known = {r[0] for r in conn.execute("SELECT path FROM clips")}
+        if holdout:
+            _evaluate_holdout(
+                conn,
+                index_dir,
+                collection,
+                models[0] if models else None,
+                crops[0] if crops else None,
+                holdout,
+                caption_set,
+                known,
+                not no_templates,
+            )
+            return
         if tag_check:
             _evaluate_tags(
                 conn,
@@ -1381,6 +1485,110 @@ def captions_drop(
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
     typer.echo(f"deleted '{name}' ({count} captions); database compacted")
+
+
+def _evaluate_holdout(
+    conn, index_dir, collection, model, crop, path, caption_set, known, templates
+):
+    """CLIP only vs captions only vs both merged, on hand-made queries (mAP, Recall@5)."""
+    rows = manifest.read_rows(path)
+    if not rows or "query" not in rows[0] or "relevant" not in rows[0]:
+        raise store.StoreError(f"{path}: needs columns 'query' and 'relevant'")
+    queries = []
+    for r in rows:
+        relevant = {x.strip() for x in (r["relevant"] or "").split(";") if x.strip()}
+        unknown = relevant - known
+        if unknown:
+            typer.echo(f"warning: not in '{collection}': {', '.join(sorted(unknown))}")
+        queries.append((r["query"].strip(), relevant & known))
+    name = _caption_set(conn, caption_set)
+    variant = _search_model(conn, collection, model, crop)
+    mname, mcrop = embed.split_variant(variant)
+    embedder = embed.load_embedder(mname, None, crop=mcrop)
+    index = store.open_index(conn, index_dir, variant)
+    vectors = query.embed_texts(embedder, [q for q, _ in queries], templates)
+    docs = store.caption_docs(conn, name)
+    paths = {r[0]: r[1] for r in conn.execute("SELECT clip_id, path FROM clips")}
+    total = store.shot_count(conn)
+
+    def clips_in_order(keys):
+        seen = []
+        for clip_id, _ in keys:
+            p = paths[clip_id]
+            if p not in seen:
+                seen.append(p)
+        return seen
+
+    results = []
+    for (text, relevant), vec in zip(queries, vectors, strict=True):
+        hits = store.search(conn, index, vec, top_shots=total)
+        clip_keys = [(h["clip_id"], h["shot_index"]) for h in hits]
+        cap = captions.rank_shots(docs, text)
+        cap_keys = [k for k, _ in cap]
+        fused_keys = [k for k, _ in captions.fuse(clip_keys, cap_keys)]
+        ranked = {
+            "CLIP": clips_in_order(clip_keys),
+            "captions": clips_in_order(cap_keys),
+            "merged": clips_in_order(fused_keys),
+        }
+        results.append(
+            {
+                "query": text,
+                "relevant": relevant,
+                "ranked": ranked,
+                "top_clip": hits[0]["score"] if hits else 0.0,
+                "top_caption": cap[0][1] if cap else 0.0,
+            }
+        )
+
+    modes = ["CLIP", "captions", "merged"]
+    scored = [r for r in results if r["relevant"]]
+    typer.echo(f"\n{variant} vs captions '{name}': {len(scored)} queries with answers")
+    typer.echo(f"  {'query':<40} {'AP: CLIP':>9} {'captions':>9} {'merged':>8}")
+    sums = {m: [0.0, 0.0] for m in modes}
+    for r in scored:
+        aps = []
+        for m in modes:
+            ap = evaluate.average_precision(r["ranked"][m], r["relevant"])
+            top5 = set(r["ranked"][m][:5])
+            sums[m][0] += ap
+            sums[m][1] += len(top5 & r["relevant"]) / len(r["relevant"])
+            aps.append(ap)
+        typer.echo(
+            f"  {r['query'][:40]:<40} {aps[0]:>9.2f} {aps[1]:>9.2f} {aps[2]:>8.2f}"
+        )
+    if scored:
+        n = len(scored)
+        typer.echo(
+            f"  {'mAP':<40} "
+            + " ".join(
+                f"{sums[m][0] / n:>{w}.3f}"
+                for m, w in zip(modes, (9, 9, 8), strict=True)
+            )
+        )
+        typer.echo(
+            f"  {'Recall@5':<40} "
+            + " ".join(
+                f"{sums[m][1] / n:>{w}.2f}"
+                for m, w in zip(modes, (9, 9, 8), strict=True)
+            )
+        )
+        gain = (sums["merged"][0] - sums["CLIP"][0]) / n
+        typer.echo(
+            f"  merged - CLIP mAP: {gain:+.3f} (rule: +0.05 or more to make merging the default)"
+        )
+    empty = [r for r in results if not r["relevant"]]
+    if empty:
+        typer.echo("\n  queries with no right answer: the best scores they still got")
+        typer.echo(f"  {'query':<40} {'CLIP':>9} {'captions':>9}  top clip (CLIP)")
+        for r in empty:
+            top = r["ranked"]["CLIP"][0] if r["ranked"]["CLIP"] else "-"
+            typer.echo(
+                f"  {r['query'][:40]:<40} {r['top_clip']:>9.3f} {r['top_caption']:>9.2f}  {top}"
+            )
+        typer.echo(
+            "  (captions: BM25 score, 0 = no caption shares a word with the query)"
+        )
 
 
 if __name__ == "__main__":

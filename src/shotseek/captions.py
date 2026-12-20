@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from collections import Counter
@@ -433,3 +434,94 @@ def shot_tags(rows) -> list[tags.ShotTag]:
                 tags.ShotTag(clip_id, shot, "content", label, hits / n, hits > 0)
             )
     return out
+
+
+# --- searching captions by keywords (BM25) and merging with CLIP (RRF) --------------------
+
+# Very common words that say nothing about what is in a frame.
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "in", "into",
+    "is", "it", "its", "of", "on", "or", "that", "the", "their", "there", "this", "to",
+    "with", "while", "which", "who", "some", "one", "two", "very", "view", "shot", "scene",
+}  # fmt: skip
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase words, singular, without stopwords: "The trees!" -> ["tree"]."""
+    return [singular(w) for w in _WORD.findall(text.lower()) if w not in STOPWORDS]
+
+
+class BM25:
+    """Okapi BM25 keyword ranking over a fixed list of documents.
+
+    score(doc, query) = sum over query words w of
+        idf(w) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(doc) / avg_len))
+    tf: how often w occurs in the document. idf(w) = ln(1 + (N - n + 0.5) / (n + 0.5)),
+    N documents, n of them containing w: rare words weigh more. k1 limits how much
+    repeating a word helps; b corrects for long documents. 1.5 and 0.75 are the usual values.
+    """
+
+    def __init__(self, documents: list[list[str]], k1: float = 1.5, b: float = 0.75):
+        self.k1, self.b = k1, b
+        self.docs = [Counter(d) for d in documents]
+        self.lengths = [len(d) for d in documents]
+        self.avg = (sum(self.lengths) / len(documents)) if documents else 0.0
+        df: Counter = Counter()
+        for d in self.docs:
+            df.update(d.keys())
+        n = len(documents)
+        self.idf = {w: math.log(1 + (n - c + 0.5) / (c + 0.5)) for w, c in df.items()}
+
+    def scores(self, query: list[str]) -> list[float]:
+        out = []
+        for counts, length in zip(self.docs, self.lengths, strict=True):
+            total = 0.0
+            norm = (
+                self.k1 * (1 - self.b + self.b * length / self.avg) if self.avg else 0
+            )
+            for w in set(query):
+                tf = counts.get(w, 0)
+                if tf:
+                    total += self.idf[w] * tf * (self.k1 + 1) / (tf + norm)
+            out.append(total)
+        return out
+
+
+def rank_shots(rows, text: str, exclude: list[str] = (), allowed=None) -> list[tuple]:
+    """Shots ranked by their best-matching keyframe caption: [((clip_id, shot), score)].
+
+    Only shots with a positive score are returned. A shot whose caption mentions an
+    excluded term is dropped; `allowed` (keyframe IDs) restricts the search like --tag.
+    """
+    docs = [
+        tokenize(r["caption"] + " " + " ".join(json.loads(r["subjects"]))) for r in rows
+    ]
+    scores = BM25(docs).scores(tokenize(text))
+    banned = [set(tokenize(e)) for e in exclude]
+    allowed_set = None if allowed is None else {int(i) for i in allowed}
+    best: dict[tuple, float] = {}
+    for r, doc, score in zip(rows, docs, scores, strict=True):
+        if score <= 0 or (
+            allowed_set is not None and r["keyframe_id"] not in allowed_set
+        ):
+            continue
+        if any(b and b <= set(doc) for b in banned):
+            continue
+        key = (r["clip_id"], r["shot_index"])
+        best[key] = max(best.get(key, 0.0), score)
+    return sorted(best.items(), key=lambda kv: -kv[1])
+
+
+RRF_K = 60  # the constant from Cormack et al. (2009), the usual default
+
+
+def fuse(*rankings: list, k: int = RRF_K) -> list[tuple]:
+    """Reciprocal Rank Fusion: score = sum over rankings of 1 / (k + rank).
+
+    Each ranking is a list of keys, best first. Returns [(key, score)], best first.
+    """
+    total: dict = {}
+    for ranking in rankings:
+        for rank, key in enumerate(ranking, start=1):
+            total[key] = total.get(key, 0.0) + 1.0 / (k + rank)
+    return sorted(total.items(), key=lambda kv: -kv[1])

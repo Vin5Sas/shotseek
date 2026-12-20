@@ -869,3 +869,16 @@ def shots_without_captions(conn: sqlite3.Connection, name: str) -> int:
         "  WHERE cap.name = ? AND k.clip_id = s.clip_id AND k.shot_index = s.shot_index)",
         (name,),
     ).fetchone()[0]
+
+
+def caption_docs(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
+    """Each captioned keyframe of a set, for keyword search."""
+    return conn.execute(
+        "SELECT cap.keyframe_id, k.clip_id, k.shot_index, cap.caption, cap.subjects "
+        "FROM captions cap JOIN keyframes k ON k.id = cap.keyframe_id WHERE cap.name = ?",
+        (name,),
+    ).fetchall()
+
+
+def shot_count(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]

@@ -1,6 +1,7 @@
 """Caption exchange: export jobs, strict import checks, storage, list and drop."""
 
 import json
+import math
 
 import pytest
 from helpers import write_ingest_tables
@@ -279,3 +280,64 @@ def test_shot_tags_follow_the_keyframe_vote():
         not got[("content", "person")].assigned and got[("content", "person")].prob == 0
     )
     assert set(captions.TAG_LABELS) >= {"night", "int", "ms", "fire", "person"}
+
+
+# --- keyword search and rank fusion ------------------------------------------------------
+
+
+def test_tokenize():
+    assert captions.tokenize("The Trees, and two BUSES!") == ["tree", "bus"]
+    assert captions.tokenize("a the of") == []
+
+
+def test_bm25_prefers_rare_words_and_short_documents():
+    docs = [
+        ["dog", "beach"],
+        ["dog", "park"],
+        ["dog", "beach", "sand", "sun", "sea", "wave"],
+    ]
+    bm = captions.BM25(docs)
+    assert bm.idf["park"] > bm.idf["dog"]  # 1 of 3 documents vs all 3
+    s = bm.scores(["dog", "beach"])
+    assert s[0] > s[2]  # same words, shorter document scores higher
+    assert s[0] > s[1]  # "beach" matched
+    assert bm.scores(["cat"]) == [0.0, 0.0, 0.0]
+    # the formula by hand for doc 1 and the word "park": tf=1, len=2, avg=10/3
+    k1, b = 1.5, 0.75
+    idf = math.log(1 + (3 - 1 + 0.5) / (1 + 0.5))
+    expected = idf * 1 * (k1 + 1) / (1 + k1 * (1 - b + b * 2 / (10 / 3)))
+    assert bm.scores(["park"])[1] == pytest.approx(expected)
+
+
+def test_rank_shots_uses_the_best_keyframe_and_honours_exclusions_and_limits():
+    def doc(kid, clip, shot, caption, subjects=()):
+        return {
+            "keyframe_id": kid,
+            "clip_id": clip,
+            "shot_index": shot,
+            "caption": caption,
+            "subjects": json.dumps(list(subjects)),
+        }
+
+    rows = [
+        doc(1, "a", 1, "a red bus on a street"),
+        doc(2, "a", 1, "an empty street"),
+        doc(3, "b", 1, "a bus near a fire"),
+        doc(4, "c", 1, "a quiet forest"),
+    ]
+    ranked = captions.rank_shots(rows, "red bus")
+    assert [k for k, _ in ranked] == [("a", 1), ("b", 1)]  # c shares no word: left out
+    assert [k for k, _ in captions.rank_shots(rows, "bus", exclude=["fire"])] == [
+        ("a", 1)
+    ]
+    assert [k for k, _ in captions.rank_shots(rows, "bus", allowed=[3])] == [("b", 1)]
+
+
+def test_fuse_by_hand():
+    clip = ["x", "y", "z"]
+    caps = ["z", "x"]
+    fused = dict(captions.fuse(clip, caps))
+    assert fused["x"] == pytest.approx(1 / 61 + 1 / 62)  # 1st and 2nd
+    assert fused["z"] == pytest.approx(1 / 63 + 1 / 61)  # 3rd and 1st
+    assert fused["y"] == pytest.approx(1 / 62)  # only one list
+    assert [k for k, _ in captions.fuse(clip, caps)] == ["x", "z", "y"]

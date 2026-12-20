@@ -363,3 +363,35 @@ def test_dropping_a_caption_set_removes_its_tags(project):
     assert not conn.execute(
         "SELECT COUNT(*) FROM tags WHERE model = 'captions:vlm'"
     ).fetchone()[0]
+
+
+def test_search_with_captions_merges_rankings(project):
+    runner.invoke(app, ["index"])
+    _import_set(project, "vlm", ANSWERS)
+    res = runner.invoke(app, ["search", "bonfire beach", "--with-captions"])
+    assert res.exit_code == 0, res.output
+    assert "captions: vlm (merged with CLIP by rank, RRF)" in res.output
+    assert "[CLIP #" in res.output and "captions #1]" in res.output
+    no_words = runner.invoke(app, ["search", "--like", "beach.mp4", "--with-captions"])
+    assert no_words.exit_code == 1 and "needs words" in no_words.output
+
+
+def test_evaluate_holdout(project):
+    runner.invoke(app, ["index"])
+    _import_set(project, "vlm", ANSWERS)
+    holdout = project / "holdout.csv"
+    holdout.write_text(
+        "query,relevant\n"
+        "bonfire at night,beach.mp4\n"
+        "pine trees,forest.mp4;missing.mp4\n"
+        "a pilot in a plane,\n"
+    )
+    res = runner.invoke(app, ["evaluate", "--holdout", str(holdout)])
+    assert res.exit_code == 0, res.output
+    assert "warning: not in 'raw': missing.mp4" in res.output
+    assert "2 queries with answers" in res.output
+    assert "mAP" in res.output and "merged - CLIP mAP" in res.output
+    assert (
+        "queries with no right answer" in res.output
+        and "a pilot in a plane" in res.output
+    )
