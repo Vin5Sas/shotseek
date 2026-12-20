@@ -4,6 +4,10 @@ The registry is a small TOML file that shotseek writes and you may also edit by 
 
     [collections.stock]
     path = "/Volumes/Footage/stock"
+    exclude = ["**/proxies/**", "SEQ010/sh040/old_plates"]   # optional
+    include = ["**/plates/**"]                                # optional
+
+include/exclude are scan rules (see scan.py).
 
 It is read with tomllib (data only) and written atomically. Registering or removing a
 collection never touches the clips themselves, and removing one keeps its cached data.
@@ -14,9 +18,10 @@ import os
 import re
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
-from shotseek import config
+from shotseek import config, scan
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_FILE_BYTES = 1_000_000
@@ -40,8 +45,33 @@ def check_name(name: str) -> str:
     return name
 
 
+@dataclass(frozen=True)
+class Entry:
+    path: Path
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+
+def _strings(path: Path, name: str, key: str, value) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+        raise LibraryError(f"{path}: {name}.{key} must be a list of strings")
+    try:
+        for v in value:
+            scan.compile_rule(v, key)
+    except scan.RuleError as exc:
+        raise LibraryError(f"{path}: {name}.{key}: {exc}") from None
+    return tuple(value)
+
+
 def load(path: Path | None = None) -> dict[str, Path]:
-    """Registered collections, name -> folder. A missing file means none."""
+    """Registered collections, name -> folder."""
+    return {name: e.path for name, e in load_entries(path).items()}
+
+
+def load_entries(path: Path | None = None) -> dict[str, Entry]:
+    """Registered collections with their rules. A missing file means none."""
     path = path or config.COLLECTIONS_FILE
     if not path.is_file():
         return {}
@@ -56,7 +86,11 @@ def load(path: Path | None = None) -> dict[str, Path]:
     for name, body in (doc.get("collections") or {}).items():
         if not isinstance(body, dict) or not isinstance(body.get("path"), str):
             raise LibraryError(f'{path}: collection {name!r} needs a path = "..." line')
-        out[check_name(name)] = Path(body["path"]).expanduser()
+        out[check_name(name)] = Entry(
+            Path(body["path"]).expanduser(),
+            _strings(path, name, "include", body.get("include")),
+            _strings(path, name, "exclude", body.get("exclude")),
+        )
     return out
 
 
@@ -65,19 +99,30 @@ def _toml_string(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)
 
 
-def save(entries: dict[str, Path], path: Path | None = None) -> None:
+def save(entries: dict[str, Entry], path: Path | None = None) -> None:
     """Write the registry atomically and check that it reads back identically."""
     path = path or config.COLLECTIONS_FILE
     lines = [HEADER]
     for name in sorted(entries):
-        lines.append(
-            f"\n[collections.{check_name(name)}]\npath = {_toml_string(str(entries[name]))}\n"
-        )
+        e = entries[name]
+        lines.append(f"\n[collections.{check_name(name)}]\n")
+        lines.append(f"path = {_toml_string(str(e.path))}\n")
+        for key in ("include", "exclude"):
+            values = getattr(e, key)
+            if values:
+                lines.append(
+                    f"{key} = [{', '.join(_toml_string(v) for v in values)}]\n"
+                )
     text = "".join(lines)
     parsed = tomllib.loads(text).get("collections", {})
-    if {n: b["path"] for n, b in parsed.items()} != {
-        n: str(p) for n, p in entries.items()
-    }:
+    expected = {
+        n: (str(e.path), list(e.include), list(e.exclude)) for n, e in entries.items()
+    }
+    got = {
+        n: (b["path"], b.get("include", []), b.get("exclude", []))
+        for n, b in parsed.items()
+    }
+    if got != expected:
         raise LibraryError("internal error: registry did not read back identically")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".collections.", suffix=".tmp")
@@ -100,17 +145,24 @@ def add(name: str, folder: Path) -> Path:
     folder = folder.expanduser().resolve()
     if not folder.is_dir():
         raise LibraryError(f"folder not found: {folder}")
+    try:  # actually open it: permissions and macOS privacy rules only show up here
+        with os.scandir(folder) as it:
+            next(it, None)
+    except OSError as exc:
+        raise LibraryError(
+            f"cannot open {folder}: {exc.strerror or exc}. {scan.permission_hint()}"
+        ) from None
     data = config.DATA_DIR.resolve()
     if _inside(folder, data) and not _inside(folder, config.RAW_DIR.resolve()):
         raise LibraryError(f"{folder} is inside shotseek's own data folder ({data})")
-    entries = load()
+    entries = load_entries()
     if name in entries:
         raise LibraryError(
-            f"collection {name!r} is already registered ({entries[name]}); "
+            f"collection {name!r} is already registered ({entries[name].path}); "
             f"remove it first to change its folder"
         )
-    for other, path in entries.items():
-        other_path = path.resolve()
+    for other, entry in entries.items():
+        other_path = entry.path.resolve()
         if other_path == folder:
             raise LibraryError(f"{folder} is already registered as {other!r}")
         if _inside(folder, other_path) or _inside(other_path, folder):
@@ -118,20 +170,61 @@ def add(name: str, folder: Path) -> Path:
                 f"{folder} overlaps collection {other!r} ({other_path}); clips would be "
                 "processed twice. Register separate folders, or use one collection"
             )
-    entries[name] = folder
+    entries[name] = Entry(folder)
     save(entries)
     return folder
 
 
 def remove(name: str) -> Path:
     """Forget a collection; returns the folder it pointed to. Nothing is deleted."""
-    entries = load()
+    entries = load_entries()
+    _require(entries, name)
+    folder = entries.pop(name).path
+    save(entries)
+    return folder
+
+
+def _require(entries: dict[str, Entry], name: str) -> Entry:
     if name not in entries:
         known = ", ".join(sorted(entries)) or "none"
         raise LibraryError(f"no registered collection {name!r} (registered: {known})")
-    folder = entries.pop(name)
+    return entries[name]
+
+
+def change_rules(
+    name: str, kind: str, patterns: list[str], drop: bool = False
+) -> Entry:
+    """Add (or with drop=True remove) include/exclude patterns of a collection."""
+    if kind not in ("include", "exclude"):
+        raise ValueError(kind)
+    entries = load_entries()
+    entry = _require(entries, name)
+    current = list(getattr(entry, kind))
+    for raw in patterns:
+        try:
+            pattern = scan.normalize(raw, entry.path)
+            scan.compile_rule(pattern, kind)
+        except scan.RuleError as exc:
+            raise LibraryError(str(exc)) from None
+        if drop:
+            if pattern not in current:
+                raise LibraryError(f"{name} has no {kind} rule {pattern!r}")
+            current.remove(pattern)
+        elif pattern not in current:
+            current.append(pattern)
+    entries[name] = Entry(
+        entry.path,
+        tuple(current) if kind == "include" else entry.include,
+        tuple(current) if kind == "exclude" else entry.exclude,
+    )
     save(entries)
-    return folder
+    return entries[name]
+
+
+def rules_for(name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(include, exclude) of a registered collection; ((), ()) if not registered."""
+    entry = load_entries().get(name)
+    return (entry.include, entry.exclude) if entry else ((), ())
 
 
 def indexed() -> list[str]:

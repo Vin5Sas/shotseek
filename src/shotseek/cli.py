@@ -27,6 +27,7 @@ from shotseek import (
     media,
     probe,
     query,
+    scan,
     shots,
     store,
     synth,
@@ -510,6 +511,13 @@ def ingest_cmd(
     force: Annotated[
         bool, typer.Option("--force", help="Re-process every clip.")
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Only list what would be processed and skipped (rules, permissions).",
+        ),
+    ] = False,
 ) -> None:
     """Probe, detect shots and save keyframes for a folder; write the shot tables. Incremental."""
     try:
@@ -530,7 +538,13 @@ def ingest_cmd(
         keyframe_quality=jpeg_quality,
     )
 
-    keys = [media.media_key(p, media_dir) for p in media.find_videos(media_dir)]
+    include, exclude = library.rules_for(name)
+    found = scan.scan(media_dir, include, exclude)
+    _print_scan(found, name)
+    if dry_run:
+        typer.echo("\ndry run: nothing was processed")
+        return
+    keys = [media.media_key(p, media_dir) for p in found.videos]
     width = max((len(k) for k in keys), default=0)
 
     def show(status: str, key: str, detail: str) -> None:
@@ -539,10 +553,22 @@ def ingest_cmd(
 
     t0 = time.time()
     report = ingest.ingest(
-        media_dir, out_dir, config.CACHE_DIR, settings, force=force, on_clip=show
+        media_dir,
+        out_dir,
+        config.CACHE_DIR,
+        settings,
+        force=force,
+        on_clip=show,
+        videos=found.videos,
+        excluded=found.excluded_keys,
     )
     for path in report.missing:
         typer.echo(f"  missing   {path}  (record kept; clip not found on disk)")
+    if report.excluded:
+        typer.echo(
+            f"  {len(report.excluded)} clip(s) ingested before are now excluded by rules "
+            "(records kept; left out of the tables)"
+        )
     counts = ", ".join(f"{n} {s}" for s, n in sorted(report.counts.items()))
     typer.echo(
         f"\ncollection '{name}': {counts or 'no videos'} in {_elapsed(time.time() - t0)}"
@@ -550,6 +576,34 @@ def ingest_cmd(
     typer.echo(f"tables: {out_dir}/clips.csv, shots.csv, keyframes.csv")
     if report.errors:
         raise typer.Exit(code=1)
+
+
+def _print_scan(found: scan.ScanResult, name: str, folders: int = 15) -> None:
+    """What a scan found: kept and excluded clips, by folder and rule; what was refused."""
+    excluded = sum(found.excluded.values())
+    typer.echo(
+        f"'{name}': {len(found.videos)} clip(s) to use"
+        + (f", {excluded} excluded by rules" if excluded else "")
+        + f" in {found.root}"
+    )
+    items = found.grouped()
+    if len(items) > 1:
+        shown = ", ".join(f"{folder} {n}" for folder, n in items[:folders])
+        more = f", ... and {len(items) - folders} more" if len(items) > folders else ""
+        typer.echo(f"  by folder: {shown}{more}")
+    for label, n in found.excluded.most_common():
+        typer.echo(f"  excluded  {n:>5}  {label}")
+    for problem in found.problems:
+        typer.echo(f"  warning: {problem}")
+    if found.unreadable:
+        typer.echo(
+            f"  {len(found.unreadable)} folder(s) could not be opened (skipped):"
+        )
+        for folder, reason in found.unreadable[:20]:
+            typer.echo(f"    {folder}: {reason}")
+        if len(found.unreadable) > 20:
+            typer.echo(f"    ... and {len(found.unreadable) - 20} more")
+        typer.echo(f"  {scan.permission_hint()}")
 
 
 def _collection(name: str | None) -> str:
@@ -1784,9 +1838,9 @@ def config_cmd(
     rows = [(s.key, *config.SOURCES[s.key]) for s in config.SETTINGS]
     rows.append(("HF_HOME", *config.SOURCES["HF_HOME"]))
     width = max(len(r[0]) for r in rows)
-    vwidth = min(60, max(len(_shown(r[1])) for r in rows))
+    swidth = max(len(r[2]) for r in rows)
     for key, value, source in rows:
-        typer.echo(f"  {key:<{width}}  {_shown(value):<{vwidth}}  {source}")
+        typer.echo(f"  {key:<{width}}  {source:<{swidth}}  {_shown(value)}")
     typer.echo(
         "\n(auto): decided per collection, e.g. the only model it is indexed with"
     )
@@ -1820,6 +1874,11 @@ def collections_add(
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
     typer.echo(f"registered {name!r} -> {stored}")
+    _print_scan(scan.scan(stored), name)
+    typer.echo(
+        f"leave folders out: shotseek collections exclude {name} PATTERN "
+        "(e.g. '**/proxies/**')"
+    )
     typer.echo(
         f"next: shotseek ingest --collection {name} && shotseek index --collection {name}"
     )
@@ -1868,6 +1927,67 @@ def collections_list() -> None:
             f"{r[3]:<{widths[3]}}  {r[4]}"
         )
     typer.echo("\n* default collection (used when --collection is not given)")
+
+
+def _change_rules(name: str, kind: str, patterns: list[str], drop: bool) -> None:
+    try:
+        entry = library.change_rules(name, kind, patterns, drop=drop)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    _show_rules(name, entry)
+
+
+def _show_rules(name: str, entry: library.Entry) -> None:
+    typer.echo(f"include: {', '.join(entry.include) or '(everything)'}")
+    typer.echo(f"exclude: {', '.join(entry.exclude) or '(nothing)'}")
+    ignore = entry.path / scan.IGNORE_FILE
+    if ignore.is_file():
+        typer.echo(f"also read: {ignore} (your file; shotseek never edits it)")
+    _print_scan(scan.scan(entry.path, entry.include, entry.exclude), name)
+
+
+_PATTERNS = typer.Argument(
+    help="Folder or file patterns relative to the collection folder, e.g. "
+    "'**/proxies/**', '*_proxy.*', 'SEQ010/sh040/old_plates'. Quote them in the shell."
+)
+_DROP = typer.Option("--remove", help="Remove these patterns instead of adding them.")
+
+
+@collections_app.command(name="exclude")
+def collections_exclude(
+    name: Annotated[str, typer.Argument(help="Registered collection.")],
+    patterns: Annotated[list[str], _PATTERNS],
+    remove: Annotated[bool, _DROP] = False,
+) -> None:
+    """Leave matching folders or files out of a collection (or --remove a rule)."""
+    _change_rules(name, "exclude", patterns, remove)
+
+
+@collections_app.command(name="include")
+def collections_include(
+    name: Annotated[str, typer.Argument(help="Registered collection.")],
+    patterns: Annotated[list[str], _PATTERNS],
+    remove: Annotated[bool, _DROP] = False,
+) -> None:
+    """Use only matching folders or files of a collection (or --remove a rule)."""
+    _change_rules(name, "include", patterns, remove)
+
+
+@collections_app.command(name="rules")
+def collections_rules(
+    name: Annotated[str, typer.Argument(help="Registered collection.")],
+) -> None:
+    """Show a collection's rules and what they keep and leave out."""
+    try:
+        entry = library.load_entries().get(name)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    if entry is None:
+        log.error("no registered collection %r", name)
+        raise typer.Exit(code=1)
+    _show_rules(name, entry)
 
 
 @collections_app.command(name="remove")

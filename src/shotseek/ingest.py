@@ -54,6 +54,9 @@ class IngestReport:
     counts: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    excluded: list[str] = field(
+        default_factory=list
+    )  # on record, now excluded by rules
 
     def add(self, status: str) -> None:
         self.counts[status] = self.counts.get(status, 0) + 1
@@ -158,8 +161,14 @@ def ingest(
     settings: IngestSettings | None = None,
     force: bool = False,
     on_clip: Callable[[str, str, str], None] | None = None,
+    videos: list[Path] | None = None,
+    excluded: set[str] | frozenset = frozenset(),
 ) -> IngestReport:
-    """Ingest every video under root. on_clip(status, path, detail) reports progress."""
+    """Ingest videos under root. on_clip(status, path, detail) reports progress.
+
+    videos: the files to process (default: every video under root); excluded: paths
+    (relative, '/') left out by collection rules, so they are not reported as missing.
+    """
     settings = settings or IngestSettings()
     sid = settings.settings_id()
     records_dir = out_dir / "records"
@@ -175,7 +184,7 @@ def ingest(
     # Pass 1: fingerprint every file. Identical files share one clip ID; the copy
     # already on record (if any) stays the primary, the others are duplicates.
     groups: dict[str, list[tuple[Path, str]]] = {}
-    for path in media.find_videos(root):
+    for path in media.find_videos(root) if videos is None else videos:
         key = media.media_key(path, root)
         try:
             groups.setdefault(media.clip_id(path), []).append((path, key))
@@ -226,7 +235,8 @@ def ingest(
     for record_path in sorted(records_dir.glob("*.json")):
         if record_path.stem not in seen:
             rec = _load_record(record_path)
-            report.missing.append(rec["path"] if rec else record_path.name)
+            where = rec["path"] if rec else record_path.name
+            (report.excluded if where in excluded else report.missing).append(where)
 
     write_tables(out_dir, present=set(seen))
     return report

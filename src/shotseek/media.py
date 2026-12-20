@@ -6,29 +6,28 @@ named by a content fingerprint (see clip_id).
 """
 
 import hashlib
+import logging
 import unicodedata
 from pathlib import Path
 
-from shotseek import config
+from shotseek import scan
+
+log = logging.getLogger(__name__)
 
 
 def find_videos(root: Path, extensions: tuple[str, ...] | None = None) -> list[Path]:
     """Return every video file under root (subfolders included), sorted.
 
     Hidden files and folders (names starting with '.') are skipped, which also
-    skips macOS resource files such as '._clip.mov'.
+    skips macOS resource files such as '._clip.mov'. Folders that cannot be opened
+    are logged as warnings. Collection rules are applied by scan.scan, not here.
     """
-    exts = tuple(e.lower() for e in (extensions or config.VIDEO_EXTENSIONS))
     if not root.is_dir():
         return []
-    found = []
-    for path in root.rglob("*"):
-        rel_parts = path.relative_to(root).parts
-        if any(part.startswith(".") for part in rel_parts):
-            continue
-        if path.is_file() and path.suffix.lower() in exts:
-            found.append(path)
-    return sorted(found)
+    result = scan.scan(root, extensions=extensions, use_ignore_file=False)
+    for folder, reason in result.unreadable:
+        log.warning("cannot open %s: %s", root / folder, reason)
+    return result.videos
 
 
 def normalize_name(name: str) -> str:
