@@ -9,8 +9,9 @@ timecodes.
 shotseek splits each clip into shots, saves representative keyframes, embeds them with
 CLIP-family models, stores everything in SQLite, and searches the embeddings exactly with numpy.
 
-> **Status: in development.** Ingest, indexing, text and image search, exclusions and
-> automatic tags work from the command line. Library management, a Gradio UI and a larger
+> **Status: in development.** Ingest, indexing, text and image search, exclusions,
+> automatic tags and optional captions from a vision-language model work from the command
+> line. Library management, a Gradio UI and a larger
 > evaluation are next. See [Roadmap](#roadmap).
 
 ## What works today
@@ -35,10 +36,15 @@ CLIP-family models, stores everything in SQLite, and searches the embeddings exa
 - **Automatic tags:** every shot is tagged for time of day, interior/exterior, shot size and
   common content (fire, water, vehicle, ...) without training, and searches can be limited to
   tags (`--tag night`). The vocabulary is a plain text file you can edit.
+- **Optional captions from any vision-language model:** export caption jobs, caption the
+  keyframes with a tool of your choice, import the answers. shotseek never runs the model
+  itself; captions improve the tags and can be searched by keyword (see [Captions](#captions-optional)).
+- **No labelling required:** tags come from CLIP or from captions; the hand-labelled manifest
+  is only for measuring quality.
 - **Measured defaults:** `shotseek evaluate` scores search and tags against a labelled
   manifest; settings such as the crop method and the exclusion weight were chosen this way.
 - **Local models only:** weights are loaded from files already on disk (`.safetensors` only);
-  shotseek never downloads a model.
+  shotseek never downloads a model and makes no network connections (see [Security](#security)).
 
 ## Quickstart
 
@@ -101,7 +107,60 @@ shotseek index                        # after an edit: re-tags in seconds, no re
 Tags are stored with their probabilities, so `shotseek evaluate --tags` can also show how
 accuracy changes at other cut-offs without re-indexing. On the 35-clip demo set
 (ViT-B/32): time of day 94% correct, interior/exterior 91%, content labels mean F1 0.72,
-shot size 64%. See [Known limits](#known-limits).
+shot size 67% (after the M4.5 label corrections). Captions from a vision-language model do
+better on every group (next section). See [Known limits](#known-limits).
+
+## Captions (optional)
+
+A vision-language model (VLM) can look at each keyframe and answer a few fixed questions:
+a one-sentence caption, time of day, interior/exterior, shot size and the main subjects.
+shotseek does **not** run the model. It exchanges plain files with whatever tool you use:
+
+```bash
+shotseek captions export                          # jobs.jsonl, prompt.txt, schema.json, README.txt
+                                                  # in data/caption_jobs/<collection>/
+# ...caption the jobs with any tool, one JSON answer per line (see the exported README.txt)...
+shotseek captions import results.jsonl --name qwen3.5-4b --dry-run   # check only
+shotseek captions import results.jsonl --name qwen3.5-4b             # store as a named set
+shotseek captions list                            # caption sets in this collection
+shotseek captions drop qwen3.5-4b                 # remove a set and its tags
+```
+
+- **Strict import:** every line is checked (known keyframe, allowed values, length limits, no
+  control or hidden direction characters). Bad lines go to `<file>.rejects.jsonl` with the
+  reason; the rest are stored. Caption text is stored and shown as text, never executed.
+- **Named sets:** several captioners (or prompt versions) can coexist and be compared;
+  `export --missing-only --name SET` exports only what a set lacks.
+- **Tags from captions:** answers are combined per shot by majority vote (abstaining on ties
+  and on "cannot tell"). With one caption set in a collection, `--tag` uses its tags;
+  `--tag-source clip|SET` chooses explicitly.
+- **Keyword search:** `search "TEXT" --with-captions` also ranks shots by caption keywords
+  (BM25) and merges both rankings by rank (Reciprocal Rank Fusion). It is **off by default**
+  because it did not beat CLIP alone (below).
+
+Measured on the 35-clip demo set with Qwen3.5-4B (4-bit, run locally with mlx-vlm on an M5 Pro,
+about 1.3 s per keyframe), prompt v2:
+
+| Tags | CLIP ViT-B/32 | Qwen3.5-4B captions |
+|---|---|---|
+| Time of day | 94% (97% of shots tagged) | 100% (91% tagged) |
+| Interior/exterior | 91% | 100% (97% tagged) |
+| Shot size | 67% | 81% (91% tagged) |
+| Content labels, mean F1 | 0.72 | 0.80 |
+
+Search on 18 held-out queries written separately (`shotseek evaluate --holdout
+data/queries_holdout.csv`), mAP over the 14 with answers:
+
+| | CLIP only | Captions only | Merged |
+|---|---|---|---|
+| ViT-B/32 | **0.915** | 0.690 | 0.896 |
+| ViT-L/14 | **0.894** | 0.690 | 0.876 |
+
+The rule, fixed before the test, was to make merging the default only if it beat CLIP alone
+by 0.05 mAP. It didn't: keywords miss synonyms ("animal" vs "giraffe") and match unhelpful
+shared words. So captions are used where they help, as filters, and CLIP does the ranking.
+The prompt was refined on these same 35 clips, so the tag numbers are somewhat optimistic;
+the M7 evaluation re-tests on new clips.
 
 ## Commands
 
@@ -112,9 +171,10 @@ shot size 64%. See [Known limits](#known-limits).
 | `shotseek shots --media DIR [--keyframes]` | Detect shots (quick check; nothing saved unless `--keyframes`) |
 | `shotseek ingest --media DIR` | Incremental ingest: probe, shots, keyframes, tables |
 | `shotseek index [--collection NAME] [--model NAME]` | Embed new keyframes, tag shots, build the search index |
-| `shotseek search ["TEXT"] [--image P] [--like C] [--tag T]` | Ranked shots matching a query (see [Searching](#searching)) |
+| `shotseek search ["TEXT"] [--image P] [--like C] [--tag T] [--with-captions]` | Ranked shots matching a query (see [Searching](#searching)) |
 | `shotseek tags [--init]` | Show each shot's tags, or write an editable vocabulary |
-| `shotseek evaluate [--exclusions] [--tags]` | Score search (Recall@K, MRR), exclusions (mAP) or tags against the manifest |
+| `shotseek evaluate [--exclusions] [--tags] [--holdout CSV]` | Score search (Recall@K, MRR), exclusions (mAP), tags, or CLIP vs captions on held-out queries |
+| `shotseek captions export\|import\|list\|drop` | Exchange caption files with a VLM tool of your choice (see [Captions](#captions-optional)) |
 | `shotseek validate` | Check a manifest CSV against its schema and the clips on disk |
 | `shotseek init-schema CSV` | Draft a schema from an existing CSV, for you to review |
 | `shotseek make-shot-tests` | Build test sequences with known cuts, dissolves and fades |
@@ -172,6 +232,7 @@ shotseek/
     embed.py           CLIP embeddings from local .safetensors weights, crop methods, safe image loading
     query.py           query parsing (-word exclusions), prompt templates, combining query parts
     tags.py            zero-shot tag vocabulary and tagging
+    captions.py        caption job export, strict result import, tags from captions, BM25, RRF
     store.py           SQLite store, tags, search matrix (exact numpy search), result lookup
     evaluate.py        Recall@K, MRR, mAP, exclusion and tag evaluation
     bench.py           search benchmark on random vectors (python -m shotseek.bench)
@@ -180,14 +241,30 @@ shotseek/
   tests/               pytest suite (generates its own test video; uses a fake model)
   notebooks/           exploration: 01 CLIP embeddings, 02 shot-detection comparison
   docs/                labelling guide
-  data/                small committed files: demo manifest, schemas, shot-test answer keys
+  data/                small committed files: demo manifest, held-out queries, schemas, shot-test answer keys
     raw/               your clips (not committed)
     cache/             keyframes, thumbnails, ingest records and tables (not committed)
     index/             per collection: shotseek.db (SQLite) + search matrices (not committed)
+    caption_jobs/      exported caption jobs (not committed: they hold absolute paths)
     tags.toml          your edited tag vocabulary, if any (not committed)
 ```
 
 Everything under `cache/` and `index/` can be deleted and rebuilt from your videos.
+
+## Security
+
+shotseek is meant to be safe to point at any folder and to run on a studio machine.
+
+- **Offline:** shotseek makes no network connections. Models are read from local
+  `.safetensors` files only (no pickled code); downloads are always commands you run yourself.
+- **Your media is read-only:** files are never renamed, moved or modified, and file names
+  are never passed through a shell.
+- **Imported files are data:** caption results, manifests and images are size-limited and
+  validated before use; nothing in them is ever executed.
+- **If you run a captioning server** for `captions export`: bind it to this machine only
+  (`--host 127.0.0.1`, many servers default to all networks), require an API key (browser
+  pages can otherwise reach local servers), keep it in its own project environment, and stop
+  it when you are done. Verify downloaded weights against the published SHA-256.
 
 ## Data and licences
 
@@ -206,11 +283,14 @@ descriptions, schemas and answer keys. Clips with unknown licences are never inc
 - **Exclusions lower scores, they don't filter:** a shot that matches the description very
   well can still appear with a little of the excluded thing in it. Use `--tag` for hard
   limits on time of day or location.
-- **Shot-size tags are unreliable** (about 60% correct): CLIP learned from image captions,
+- **CLIP shot-size tags are unreliable** (about 60% correct): CLIP learned from image captions,
   which rarely name the framing. No cut-off reaches 80% while still tagging most shots.
-- **Time of day is always guessed:** for studio or windowless shots with no visible time of
-  day, the tagger still picks day, night or twilight, often confidently. It only abstains
-  when the options are close.
+  Caption tags do better (81%).
+- **CLIP always guesses time of day:** for studio or windowless shots with no visible time of
+  day, it still picks day, night or twilight, often confidently. Caption tags can answer
+  "cannot tell" and abstain.
+- **Caption keyword search matches words, not meaning:** "animal" does not find a caption
+  that says "giraffe", and a common shared word can lift a wrong shot. Hence it is opt-in.
 - **Some content labels are weak:** `person` finds about a third of the shots with people
   (small or partial figures are missed); `flower` has only one example in the demo set, so
   it is not measured yet.
@@ -243,11 +323,17 @@ housekeeping. See [CHANGELOG.md](CHANGELOG.md) for progress by milestone.
 - [x] M2 ingest: shot detection, keyframes, incremental tables
 - [x] M3 index and text search: SQLite, exact numpy search, local models
 - [x] M4 smarter queries: whole-frame crops, exclusions, image and example queries, automatic tags
-- [ ] M4.5 optional captions from a small vision-language model (Apple silicon), as a second opinion
-- [ ] M5 library management: several folders searched together, ignore rules, sync, video queries
-- [ ] M6 Gradio UI
-- [ ] M7 evaluation: harder queries, graded relevance, CLIP vs SigLIP 2
+- [x] M4.5 optional captions from any vision-language model: file exchange, strict import,
+  caption tags, keyword search (measured; opt-in)
+- [ ] M5 library management: several folders searched together, ignore rules, sync, a
+  `shotseek.toml` settings file (default model, tag sources)
+- [ ] M6 Gradio UI (local only)
+- [ ] M7 evaluation and a calibration bench: harder queries, compare models, crops and caption
+  sets on your own sample and apply the winners; CLIP vs SigLIP 2; caption text embeddings
 - [ ] M8 release: demo, docs, Colab notebook
+
+After the first release: live captioning from a local server, video-clip queries, and search
+by spoken dialogue.
 
 ## Licence
 

@@ -6,6 +6,47 @@ follow [Semantic Versioning](https://semver.org/) from the first release.
 
 ## [Unreleased]
 
+### M4.5: optional VLM captions
+
+#### Added
+- `shotseek captions export`: writes caption jobs for a collection's keyframes
+  (`jobs.jsonl`, `prompt.txt`, `schema.json`, `README.txt`) to `data/caption_jobs/<collection>/`;
+  `--missing-only --name SET` exports only keyframes a set lacks. shotseek never runs a model.
+- `shotseek captions import RESULTS --name SET`: strict, line-by-line validation (known
+  keyframe keys, allowed values, size and length caps, NFC text without control or
+  bidirectional characters); bad lines go to `<file>.rejects.jsonl` with the reason;
+  `--dry-run` checks without storing. Re-importing a name updates it.
+- `shotseek captions list` and `captions drop NAME` (also removes the set's tags).
+- Prompt v2 with a fingerprint (first 12 hex characters of its SHA-256) stored per set.
+- Tags from captions: majority vote across a shot's keyframes for time, location and shot
+  size (abstains on ties and "cannot tell"); content labels from caption words and subjects.
+  Stored as tag model `captions:SET`, recomputed when the set changes.
+- `search --tag-source clip|SET`; with one caption set in a collection its tags are the default,
+  and the summary notes shots without captions.
+- `search --with-captions [--caption-set SET]`: BM25 keyword ranking over captions (k1 1.5,
+  b 0.75, best keyframe per shot) merged with CLIP's ranking by Reciprocal Rank Fusion (k 60);
+  each result shows its rank in both lists.
+- `evaluate --tags` also scores each caption set; `evaluate --holdout CSV` compares CLIP only,
+  captions only and merged (mAP, Recall@5, best scores on queries with no answer).
+- `data/queries_holdout.csv`: 18 queries written separately from the manifest (4 with no
+  matching clip).
+- README sections on captions and security.
+
+#### Decided by measurement
+- Caption tags (Qwen3.5-4B, 4-bit, thinking off) beat CLIP ViT-B/32 tags in every group on the
+  demo set: time of day 100% vs 94%, interior/exterior 100% vs 91%, shot size 81% vs 67%,
+  content mean F1 0.80 vs 0.72 (rule: 5 points or 0.05 F1). Prompt v2 was refined on the same
+  clips, so these are optimistic.
+- Thinking mode off: 1.2 s instead of 12.9 s per keyframe on 20 keyframes, with no overall
+  accuracy gain.
+- Merged caption search is **not** the default: on the held-out queries it scored mAP 0.896 vs
+  0.915 for CLIP alone with ViT-B/32 (0.876 vs 0.894 with ViT-L/14); the rule required +0.05.
+  The held-out queries will not be used for further tuning.
+
+#### Changed
+- Demo manifest corrections found while checking caption answers: one clip's hair colour,
+  shot size and subjects, and the time of day of several clips (including two set to `na`).
+
 ### M4: smarter queries
 
 #### Added
