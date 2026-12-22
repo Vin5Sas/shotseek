@@ -218,7 +218,7 @@ def test_collections_commands(tmp_path, monkeypatch):
     listed = runner.invoke(app, ["collections", "list"])
     assert "*stock" in listed.output and "not indexed" in listed.output
     removed = runner.invoke(app, ["collections", "remove", "stock"])
-    assert removed.exit_code == 0 and "untouched" in removed.output
+    assert removed.exit_code == 0 and "were not touched" in removed.output
     assert runner.invoke(app, ["collections", "remove", "stock"]).exit_code == 1
 
 

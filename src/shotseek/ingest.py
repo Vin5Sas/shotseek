@@ -175,6 +175,12 @@ def ingest(
     records_dir.mkdir(parents=True, exist_ok=True)
     report = IngestReport()
     seen: dict[str, str] = {}
+    # path -> clip ID on record, to tell "replaced" (same path, new content) from "new"
+    on_record: dict[str, str] = {}
+    for record_path in records_dir.glob("*.json"):
+        rec = _load_record(record_path)
+        if rec:
+            on_record[rec["path"]] = record_path.stem
 
     def note(status: str, key: str, detail: str = "") -> None:
         report.add(status)
@@ -226,16 +232,23 @@ def ingest(
             note("error", key, str(exc))
             continue
         _write_atomic(record_path, json.dumps(record, indent=1))
-        note(
-            "updated" if old else "new",
-            key,
-            f"{len(record['shots'])} shot(s), {len(record['keyframes'])} keyframe(s)",
+        detail = (
+            f"{len(record['shots'])} shot(s), {len(record['keyframes'])} keyframe(s)"
         )
+        previous = on_record.get(key)
+        if old:
+            note("updated", key, detail)
+        elif previous and previous != cid:
+            note("replaced", key, f"new content at the same path; {detail}")
+        else:
+            note("new", key, detail)
 
     for record_path in sorted(records_dir.glob("*.json")):
         if record_path.stem not in seen:
             rec = _load_record(record_path)
             where = rec["path"] if rec else record_path.name
+            if where in seen.values():
+                continue  # replaced: the path now holds other content (see above)
             (report.excluded if where in excluded else report.missing).append(where)
 
     write_tables(out_dir, present=set(seen))

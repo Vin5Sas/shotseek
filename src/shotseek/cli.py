@@ -1,6 +1,9 @@
 """shotseek command-line interface (Typer)."""
 
+import contextlib
 import csv
+import json
+import os
 import platform
 import shlex
 import shutil
@@ -23,6 +26,7 @@ from shotseek import (
     ingest,
     keyframes,
     library,
+    locks,
     manifest,
     media,
     probe,
@@ -552,16 +556,28 @@ def ingest_cmd(
             typer.echo(f"  {status:<9} {key:<{width}}  {detail}".rstrip())
 
     t0 = time.time()
-    report = ingest.ingest(
-        media_dir,
-        out_dir,
-        config.CACHE_DIR,
-        settings,
-        force=force,
-        on_clip=show,
-        videos=found.videos,
-        excluded=found.excluded_keys,
-    )
+    with _locked(name):
+        report = ingest.ingest(
+            media_dir,
+            out_dir,
+            config.CACHE_DIR,
+            settings,
+            force=force,
+            on_clip=show,
+            videos=found.videos,
+            excluded=found.excluded_keys,
+        )
+        _save_ingest_options(
+            out_dir,
+            {
+                "threshold": threshold,
+                "min_shot": min_shot,
+                "detect_fades": detect_fades,
+                "every": every,
+                "keyframe_size": keyframe_size,
+                "jpeg_quality": jpeg_quality,
+            },
+        )
     for path in report.missing:
         typer.echo(f"  missing   {path}  (record kept; clip not found on disk)")
     if report.excluded:
@@ -576,6 +592,52 @@ def ingest_cmd(
     typer.echo(f"tables: {out_dir}/clips.csv, shots.csv, keyframes.csv")
     if report.errors:
         raise typer.Exit(code=1)
+
+
+INGEST_OPTIONS_FILE = "ingest_options.json"
+
+
+def _save_ingest_options(out_dir: Path, options: dict) -> None:
+    """Remember a collection's ingest options, so `sync` reuses them."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / f".{INGEST_OPTIONS_FILE}.tmp"
+    tmp.write_text(json.dumps(options, indent=1), encoding="utf-8")
+    os.replace(tmp, out_dir / INGEST_OPTIONS_FILE)
+
+
+def _load_ingest_options(out_dir: Path) -> dict:
+    """The options last used for a collection (empty: shotseek's defaults)."""
+    allowed = {
+        "threshold": float,
+        "min_shot": float,
+        "detect_fades": bool,
+        "every": float,
+        "keyframe_size": int,
+        "jpeg_quality": int,
+    }
+    try:
+        data = json.loads((out_dir / INGEST_OPTIONS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: v
+        for k, v in data.items()
+        if k in allowed
+        and isinstance(v, allowed[k])
+        and not (allowed[k] is not bool and isinstance(v, bool))
+    }
+
+
+@contextlib.contextmanager
+def _locked(name: str):
+    try:
+        with locks.collection_lock(name):
+            yield
+    except locks.LockedError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
 
 
 def _print_scan(found: scan.ScanResult, name: str, folders: int = 15) -> None:
@@ -686,55 +748,60 @@ def index_cmd(
 ) -> None:
     """Embed a collection's keyframes and build its search index. Incremental."""
     collection = _collection(collection)
-    t0 = time.time()
-    model = model or config.MODEL or embed.DEFAULT_MODEL
-    crop = crop or config.CROP or embed.DEFAULT_CROP
-    try:
-        spec = embed.get_spec(model)
-        variant = embed.variant_name(model, crop)
-        conn, index_dir = _open_db(collection)
-        report = store.sync_tables(conn, config.INGEST_DIR / collection)
-        store.register_model(conn, variant, spec.arch, spec.tag, spec.dim)
-        todo = store.keyframes_without_vectors(conn, variant)
+    with _locked(collection):
+        t0 = time.time()
+        model = model or config.MODEL or embed.DEFAULT_MODEL
+        crop = crop or config.CROP or embed.DEFAULT_CROP
+        try:
+            spec = embed.get_spec(model)
+            variant = embed.variant_name(model, crop)
+            conn, index_dir = _open_db(collection)
+            report = store.sync_tables(conn, config.INGEST_DIR / collection)
+            store.register_model(conn, variant, spec.arch, spec.tag, spec.dim)
+            todo = store.keyframes_without_vectors(conn, variant)
+            typer.echo(
+                f"collection '{collection}': {report.clips} clips; keyframes "
+                f"+{report.keyframes_added} -{report.keyframes_removed}; "
+                f"{len(todo)} to embed with {variant}"
+            )
+            if todo:
+                embedder = embed.load_embedder(model, weights, crop=crop)
+                done = 0
+                for start in range(0, len(todo), batch):
+                    part = todo[start : start + batch]
+                    paths = [config.CACHE_DIR / r["keyframe"] for r in part]
+                    vectors, ok = embedder.encode_images(paths)
+                    store.add_vectors(
+                        conn, variant, [part[i]["id"] for i in ok], vectors
+                    )
+                    done += len(ok)
+                    typer.echo(f"  embedded {done}/{len(todo)}", nl=False)
+                    typer.echo("\r", nl=False)
+                typer.echo(f"  embedded {done}/{len(todo)}")
+            index = store.open_index(
+                conn, index_dir, variant, "float16" if compact else "float32"
+            )
+            loaded = {}
+
+            def get_embedder():
+                if "e" not in loaded:
+                    loaded["e"] = (
+                        embedder
+                        if todo
+                        else embed.load_embedder(model, weights, crop=crop)
+                    )
+                return loaded["e"]
+
+            retagged, shots_tagged = _update_tags(conn, variant, get_embedder)
+            if retagged:
+                typer.echo(f"  tagged {shots_tagged} shots")
+        except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
+            log.error("%s", exc)
+            raise typer.Exit(code=1) from None
         typer.echo(
-            f"collection '{collection}': {report.clips} clips; keyframes "
-            f"+{report.keyframes_added} -{report.keyframes_removed}; "
-            f"{len(todo)} to embed with {variant}"
+            f"index ready: {index.size} vectors ({index.vectors.dtype}) "
+            f"in {_elapsed(time.time() - t0)}; {index_dir}"
         )
-        if todo:
-            embedder = embed.load_embedder(model, weights, crop=crop)
-            done = 0
-            for start in range(0, len(todo), batch):
-                part = todo[start : start + batch]
-                paths = [config.CACHE_DIR / r["keyframe"] for r in part]
-                vectors, ok = embedder.encode_images(paths)
-                store.add_vectors(conn, variant, [part[i]["id"] for i in ok], vectors)
-                done += len(ok)
-                typer.echo(f"  embedded {done}/{len(todo)}", nl=False)
-                typer.echo("\r", nl=False)
-            typer.echo(f"  embedded {done}/{len(todo)}")
-        index = store.open_index(
-            conn, index_dir, variant, "float16" if compact else "float32"
-        )
-        loaded = {}
-
-        def get_embedder():
-            if "e" not in loaded:
-                loaded["e"] = (
-                    embedder if todo else embed.load_embedder(model, weights, crop=crop)
-                )
-            return loaded["e"]
-
-        retagged, shots_tagged = _update_tags(conn, variant, get_embedder)
-        if retagged:
-            typer.echo(f"  tagged {shots_tagged} shots")
-    except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
-        log.error("%s", exc)
-        raise typer.Exit(code=1) from None
-    typer.echo(
-        f"index ready: {index.size} vectors ({index.vectors.dtype}) "
-        f"in {_elapsed(time.time() - t0)}; {index_dir}"
-    )
 
 
 def _update_tags(conn, variant: str, embedder_factory) -> tuple[bool, int]:
@@ -2000,7 +2067,9 @@ def collections_remove(
     except library.LibraryError as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
-    typer.echo(f"removed {name!r} (was {folder}); the clips are untouched")
+    typer.echo(
+        f"removed {name!r} from the registry; {folder} and its files were not touched"
+    )
     leftovers = [
         p for p in (config.INGEST_DIR / name, config.INDEX_DIR / name) if p.exists()
     ]
@@ -2008,6 +2077,333 @@ def collections_remove(
         typer.echo("its cached data is kept (searchable as before, re-add to reuse):")
         for p in leftovers:
             typer.echo(f"  {p}")
+
+
+# --- sync ------------------------------------------------------------------------------------
+
+
+def _sync_names(collections: list[str] | None, all_collections: bool) -> list[str]:
+    if all_collections and collections:
+        raise library.LibraryError("use --all or --collection, not both")
+    if all_collections:
+        names = sorted(library.load())
+        if not names:
+            raise library.LibraryError(
+                "no registered collections; add one: shotseek collections add NAME FOLDER"
+            )
+        return names
+    return [library.resolve(c) for c in dict.fromkeys(collections or [None])]
+
+
+def _sync_one(name: str) -> bool:
+    """Ingest then index one collection, keeping every model it is indexed with."""
+    out_dir = config.INGEST_DIR / name
+    if name not in library.load() and name != config.RAW_DIR.name:
+        log.error(
+            "'%s' is not registered, so its folder is unknown: "
+            "shotseek collections add %s FOLDER",
+            name,
+            name,
+        )
+        return False
+    try:
+        with _locked(name):
+            ingest_cmd(collection=name, **_load_ingest_options(out_dir))
+            db = config.INDEX_DIR / name / store.DB_NAME
+            variants = []
+            if db.is_file():
+                conn, index_dir = _open_db(name)
+                variants = store.indexed_models(conn)
+                compact = {v: any(index_dir.glob(f"{v}.g*.f16.npy")) for v in variants}
+                conn.close()
+            if not variants:  # first time: the default model
+                model = config.MODEL or embed.DEFAULT_MODEL
+                variants = [
+                    embed.variant_name(model, config.CROP or embed.DEFAULT_CROP)
+                ]
+                compact = {variants[0]: False}
+            for variant in variants:
+                model, crop = embed.split_variant(variant)
+                index_cmd(
+                    collection=name, model=model, crop=crop, compact=compact[variant]
+                )
+    except typer.Exit as exc:
+        return exc.exit_code == 0
+    return True
+
+
+def _signature(name: str) -> frozenset:
+    """Paths, sizes and modification times of a collection's videos: cheap to compare."""
+    entry = library.load_entries().get(name)
+    folder = entry.path if entry else config.RAW_DIR
+    found = scan.scan(folder, *(library.rules_for(name)))
+    sig = set()
+    for path in found.videos:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        sig.add((str(path), st.st_size, st.st_mtime_ns))
+    return frozenset(sig | {("unreadable", r[0], 0) for r in found.unreadable})
+
+
+@app.command(name="sync")
+def sync_cmd(
+    collections: Annotated[
+        list[str] | None,
+        typer.Option("--collection", help="Collection(s) to update (repeatable)."),
+    ] = None,
+    all_collections: Annotated[
+        bool, typer.Option("--all", help="Every registered collection.")
+    ] = False,
+    watch: Annotated[
+        float | None,
+        typer.Option(
+            "--watch",
+            min=5,
+            help="Keep running: check for changed files every this many seconds.",
+        ),
+    ] = None,
+) -> None:
+    """Bring collections up to date: ingest new or changed clips, then index them."""
+    try:
+        names = _sync_names(collections, all_collections)
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    failed = [n for n in names if not _sync_one(n)]
+    if watch is None:
+        if failed:
+            log.error("not up to date: %s", ", ".join(failed))
+            raise typer.Exit(code=1)
+        return
+    pid = os.getpid()
+    typer.echo(
+        f"\nwatching {', '.join(names)}: checking every {watch:g} s (process {pid})\n"
+        f"stop: Ctrl+C here. If it does not respond: kill {pid} "
+        f"(force: kill -9 {pid}; on Windows: taskkill /PID {pid} /F)"
+    )
+    seen = {n: _signature(n) for n in names}
+    try:
+        while True:
+            time.sleep(watch)
+            for name in names:
+                now = _signature(name)
+                if now != seen[name]:
+                    typer.echo(f"\n[{time.strftime('%H:%M:%S')}] changes in '{name}'")
+                    _sync_one(name)
+                    seen[name] = _signature(name)
+    except KeyboardInterrupt:
+        typer.echo("\nstopped watching")
+
+
+# --- clean -----------------------------------------------------------------------------------
+
+
+def _size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for dirpath, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
+def _human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _inside_data(path: Path) -> bool:
+    data = config.DATA_DIR.resolve()
+    target = path.resolve()
+    return target != data and data in target.parents
+
+
+def _clip_ids_in_tables(out_dir: Path) -> set[str]:
+    path = out_dir / "clips.csv"
+    if not path.is_file():
+        return set()
+    with open(path, newline="", encoding="utf-8") as f:
+        return {row["clip_id"] for row in csv.DictReader(f)}
+
+
+@app.command(name="clean")
+def clean_cmd(
+    purge: Annotated[
+        str | None,
+        typer.Option(
+            "--purge",
+            help="Delete ALL cached data of a collection removed from the registry.",
+        ),
+    ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option(
+            "--variant",
+            help="Delete one model variant's vectors, e.g. clip-b32 (centre crop). "
+            "Needs --collection.",
+        ),
+    ] = None,
+    collection: Annotated[
+        str | None,
+        typer.Option("--collection", help="Collection for --variant."),
+    ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Really delete (default: only show).")
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Also clean collections where most clips look gone (drive not connected?).",
+        ),
+    ] = False,
+) -> None:
+    """Free disk space: data of clips that are gone, unused files, dropped variants.
+
+    Only files under shotseek's data folder are ever deleted; your clips never are.
+    Without --yes nothing is deleted: you see what would go and how much space it frees.
+    """
+    try:
+        entries = library.load_entries()
+    except library.LibraryError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    ingest_names = (
+        sorted(p.name for p in config.INGEST_DIR.iterdir() if (p / "records").is_dir())
+        if config.INGEST_DIR.is_dir()
+        else []
+    )
+    names = sorted(set(ingest_names) | set(library.indexed()))
+    if purge:
+        library.check_folder_name(purge)
+        if purge in entries:
+            log.error(
+                "'%s' is still registered: shotseek collections remove %s", purge, purge
+            )
+            raise typer.Exit(code=1)
+        if (
+            purge not in names
+            and not (config.DATA_DIR / "caption_jobs" / purge).exists()
+        ):
+            log.error("no data for a collection named '%s'", purge)
+            raise typer.Exit(code=1)
+    if variant and not collection:
+        log.error("--variant needs --collection NAME")
+        raise typer.Exit(code=1)
+
+    plan: list[tuple[str, Path, int]] = []  # (what, path, bytes)
+    notes: list[str] = []
+    live: set[str] = set()  # clip IDs whose keyframes are still needed
+    with contextlib.ExitStack() as stack:
+        for name in names:  # no collection may change while we decide
+            stack.enter_context(_locked(name))
+        for name in ingest_names:
+            out_dir = config.INGEST_DIR / name
+            records = sorted((out_dir / "records").glob("*.json"))
+            if name == purge:
+                continue
+            present = _clip_ids_in_tables(out_dir)
+            orphans = [r for r in records if r.stem not in present]
+            entry = entries.get(name)
+            if entry and not entry.path.is_dir():
+                notes.append(
+                    f"'{name}': folder {entry.path} not found (drive not connected?); "
+                    "skipped"
+                )
+                live |= {r.stem for r in records}
+                continue
+            if records and len(orphans) > len(records) / 2 and not force:
+                notes.append(
+                    f"'{name}': {len(orphans)} of {len(records)} clips look gone; "
+                    "skipped in case a drive is not connected (--force to clean anyway)"
+                )
+                live |= {r.stem for r in records}
+                continue
+            live |= {r.stem for r in records if r.stem in present}
+            for r in orphans:
+                plan.append(
+                    (f"'{name}': records of clips no longer in it", r, _size(r))
+                )
+        if purge:
+            for path in (
+                config.INGEST_DIR / purge,
+                config.INDEX_DIR / purge,
+                config.DATA_DIR / "caption_jobs" / purge,
+            ):
+                if path.exists():
+                    plan.append((f"'{purge}': all its data (purge)", path, _size(path)))
+        for folder, what in (
+            (config.KEYFRAMES_DIR, "keyframes"),
+            (config.THUMBS_DIR, "thumbnails"),
+        ):
+            if folder.is_dir():
+                for d in sorted(folder.iterdir()):
+                    if d.is_dir() and d.name not in live:
+                        plan.append(
+                            (f"{what} of clips no collection uses", d, _size(d))
+                        )
+        for name in library.indexed():
+            if name == purge:
+                continue
+            conn, index_dir = _open_db(name)
+            for path in store.stale_matrices(conn, index_dir):
+                plan.append((f"'{name}': old search-matrix files", path, _size(path)))
+            if variant and name == collection:
+                if variant not in store.indexed_models(conn):
+                    log.error(
+                        "'%s' has no variant %s (it has: %s)",
+                        name,
+                        variant,
+                        ", ".join(store.indexed_models(conn)) or "none",
+                    )
+                    raise typer.Exit(code=1)
+                n = store.variant_size(conn, variant)
+                notes.append(f"'{name}': variant {variant}: {n} vectors and its tags")
+            conn.close()
+
+        groups: dict[str, list[int]] = {}
+        for what, _, size in plan:
+            groups.setdefault(what, [0, 0])
+            groups[what][0] += 1
+            groups[what][1] += size
+        for what, (count, size) in groups.items():
+            typer.echo(f"  {what}: {count} item(s), {_human(size)}")
+        for note in notes:
+            typer.echo(f"  {note}")
+        total = sum(size for _, _, size in plan)
+        if not plan and not variant:
+            typer.echo("nothing to clean")
+            return
+        if not yes:
+            typer.echo(
+                f"\nwould free about {_human(total)}; nothing deleted (add --yes)"
+            )
+            return
+        outside = [path for _, path, _ in plan if not _inside_data(path)]
+        if outside:  # checked for ALL paths before deleting ANY: never outside data/
+            for path in outside[:5]:
+                log.error("refusing to delete %s: outside %s", path, config.DATA_DIR)
+            log.error("nothing was deleted")
+            raise typer.Exit(code=1)
+        for _, path, _ in plan:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        if variant:
+            conn, index_dir = _open_db(collection)
+            store.drop_variant(conn, index_dir, variant)
+            conn.close()
+        typer.echo(f"\nfreed about {_human(total)}")
 
 
 if __name__ == "__main__":

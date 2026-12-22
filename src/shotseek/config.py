@@ -166,6 +166,8 @@ INGEST_DIR = CACHE_DIR / "ingest"
 INDEX_DIR = DATA_DIR / "index"
 # Registered collections (name -> folder); maintained by `shotseek collections`
 COLLECTIONS_FILE = DATA_DIR / "collections.toml"
+# One lock file per collection being updated (see locks.py)
+LOCKS_DIR = DATA_DIR / "locks"
 # Shot-detection test footage: real/ (downloaded) and synth/ (generated).
 SHOT_TESTS_DIR = DATA_DIR / "shot_tests"
 # Committed descriptions of that footage, kept at data/ level.

@@ -22,6 +22,7 @@ can replace MatrixIndex later (e.g. an approximate index for tens of millions).
 import csv
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -882,3 +883,42 @@ def caption_docs(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
 
 def shot_count(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]
+
+
+_MATRIX_FILE = re.compile(r"^(?P<model>.+)\.g(?P<gen>\d{8})\.(?:f32|f16|ids)\.npy$")
+
+
+def stale_matrices(conn: sqlite3.Connection, index_dir: Path) -> list[Path]:
+    """Search-matrix files no longer used: old generations, or models that are gone."""
+    current = {
+        r["name"]: r["generation"]
+        for r in conn.execute("SELECT name, generation FROM models")
+    }
+    stale = []
+    for path in sorted(index_dir.glob("*.npy")):
+        m = _MATRIX_FILE.match(path.name)
+        if m and current.get(m["model"]) != int(m["gen"]):
+            stale.append(path)
+    return stale
+
+
+def variant_size(conn: sqlite3.Connection, model: str) -> int:
+    """Number of stored vectors of a model variant."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM embeddings WHERE model = ?", (model,)
+    ).fetchone()[0]
+
+
+def drop_variant(conn: sqlite3.Connection, index_dir: Path, model: str) -> int:
+    """Delete a model variant: its vectors, tags and search matrices. Returns vectors."""
+    count = variant_size(conn, model)
+    with conn:
+        deleted = conn.execute("DELETE FROM models WHERE name = ?", (model,)).rowcount
+        conn.execute("DELETE FROM embeddings WHERE model = ?", (model,))
+        conn.execute("DELETE FROM tags WHERE model = ?", (model,))
+        conn.execute("DELETE FROM meta WHERE key = ?", (f"tags:{model}",))
+    if not deleted:
+        raise StoreError(f"no model variant named {model!r} in this collection")
+    conn.execute("VACUUM")
+    _remove_old_matrices(index_dir, model, keep=set())
+    return count
