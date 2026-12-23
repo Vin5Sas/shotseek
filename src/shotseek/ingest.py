@@ -54,6 +54,7 @@ class IngestReport:
     counts: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    fingerprinted: int = 0  # files read to fingerprint (the rest reused size+mtime)
     excluded: list[str] = field(
         default_factory=list
     )  # on record, now excluded by rules
@@ -163,11 +164,18 @@ def ingest(
     on_clip: Callable[[str, str, str], None] | None = None,
     videos: list[Path] | None = None,
     excluded: set[str] | frozenset = frozenset(),
+    on_plan: Callable[[list[tuple[str, int]]], None] | None = None,
 ) -> IngestReport:
     """Ingest videos under root. on_clip(status, path, detail) reports progress.
 
     videos: the files to process (default: every video under root); excluded: paths
     (relative, '/') left out by collection rules, so they are not reported as missing.
+    on_plan([(path, bytes), ...]) is called once with the clips that will be processed,
+    before the slow part starts (for estimates and progress).
+
+    Fingerprints are reused for files whose size and modification time are unchanged
+    since the last run (kept in <out_dir>/fingerprints.json), so an unchanged library
+    is not re-read; --force fingerprints every file again.
     """
     settings = settings or IngestSettings()
     sid = settings.settings_id()
@@ -189,25 +197,34 @@ def ingest(
 
     # Pass 1: fingerprint every file. Identical files share one clip ID; the copy
     # already on record (if any) stays the primary, the others are duplicates.
+    known = {} if force else _load_fingerprints(out_dir)
+    fingerprints: dict[str, list] = {}
+    sizes: dict[str, int] = {}
     groups: dict[str, list[tuple[Path, str]]] = {}
     for path in media.find_videos(root) if videos is None else videos:
         key = media.media_key(path, root)
         try:
-            groups.setdefault(media.clip_id(path), []).append((path, key))
+            st = path.stat()
+            cached = known.get(key)
+            if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                cid = cached[2]
+            else:
+                cid = media.clip_id(path)
+                report.fingerprinted += 1
         except OSError as exc:
             report.errors.append(f"{key}: cannot read: {exc}")
             note("error", key, str(exc))
+            continue
+        fingerprints[key] = [st.st_size, st.st_mtime_ns, cid]
+        sizes[key] = st.st_size
+        groups.setdefault(cid, []).append((path, key))
 
-    # Pass 2: process or reuse each clip.
+    # Pass 2: decide what each clip needs, then process (the slow part).
+    plan = []
     for cid, members in groups.items():
         record_path = records_dir / f"{cid}.json"
         old = _load_record(record_path)
         members.sort(key=lambda m: (old is None or m[1] != old.get("path"), m[1]))
-        path, key = members[0]
-        seen[cid] = key
-        for _, dup_key in members[1:]:
-            note("duplicate", dup_key, f"same content as {key}")
-
         reusable = (
             old is not None
             and not force
@@ -215,6 +232,15 @@ def ingest(
             and old.get("record_version") == RECORD_VERSION
             and _files_present(old, cache_dir)
         )
+        plan.append((cid, members, record_path, old, reusable))
+    if on_plan:
+        on_plan([(m[0][1], sizes[m[0][1]]) for _, m, _, _, r in plan if not r])
+
+    for cid, members, record_path, old, reusable in plan:
+        path, key = members[0]
+        seen[cid] = key
+        for _, dup_key in members[1:]:
+            note("duplicate", dup_key, f"same content as {key}")
         if reusable:
             if old["path"] != key:
                 previous = old["path"]
@@ -252,7 +278,31 @@ def ingest(
             (report.excluded if where in excluded else report.missing).append(where)
 
     write_tables(out_dir, present=set(seen))
+    _write_atomic(out_dir / FINGERPRINTS_FILE, json.dumps(fingerprints))
     return report
+
+
+FINGERPRINTS_FILE = "fingerprints.json"
+
+
+def _load_fingerprints(out_dir: Path) -> dict[str, list]:
+    """path -> [size, mtime_ns, clip_id] from the last run; anything odd is ignored."""
+    try:
+        data = json.loads((out_dir / FINGERPRINTS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: v
+        for k, v in data.items()
+        if isinstance(v, list)
+        and len(v) == 3
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in v[:2])
+        and isinstance(v[2], str)
+        and len(v[2]) == 16
+        and all(c in "0123456789abcdef" for c in v[2])
+    }
 
 
 def write_tables(out_dir: Path, present: set[str] | None = None) -> dict[str, int]:

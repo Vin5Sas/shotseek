@@ -30,6 +30,7 @@ from shotseek import (
     manifest,
     media,
     probe,
+    progress,
     query,
     scan,
     shots,
@@ -550,10 +551,34 @@ def ingest_cmd(
         return
     keys = [media.media_key(p, media_dir) for p in found.videos]
     width = max((len(k) for k in keys), default=0)
+    job: dict = {}  # filled by plan(): the clips to process and a time tracker
+
+    def plan(todo: list[tuple[str, int]]) -> None:
+        if not todo:
+            return
+        total = sum(size for _, size in todo)
+        job["sizes"] = dict(todo)
+        job["n"], job["i"] = len(todo), 0
+        job["tracker"] = progress.Tracker("ingest_bytes_per_s", total)
+        typer.echo(
+            f"  {len(todo)} clip(s) to process ({_human(total)}): "
+            f"{progress.estimate('ingest_bytes_per_s', total)}"
+        )
 
     def show(status: str, key: str, detail: str) -> None:
-        if status != "unchanged":
-            typer.echo(f"  {status:<9} {key:<{width}}  {detail}".rstrip())
+        if status == "unchanged":
+            return
+        line = f"  {status:<9} {key:<{width}}  {detail}".rstrip()
+        if key in job.get("sizes", {}) and status in (
+            "new",
+            "updated",
+            "replaced",
+            "error",
+        ):
+            job["i"] += 1
+            job["tracker"].advance(job["sizes"][key])
+            line += f"  [{job['i']}/{job['n']}, {job['tracker'].left()}]"
+        typer.echo(line)
 
     t0 = time.time()
     with _locked(name):
@@ -566,7 +591,10 @@ def ingest_cmd(
             on_clip=show,
             videos=found.videos,
             excluded=found.excluded_keys,
+            on_plan=plan,
         )
+        if "tracker" in job:
+            job["tracker"].finish()
         _save_ingest_options(
             out_dir,
             {
@@ -745,7 +773,8 @@ def index_cmd(
     ] = 32,
     crop: Annotated[str | None, _CROP] = None,
     compact: Annotated[bool, _COMPACT] = False,
-) -> None:
+    quiet: Annotated[bool, typer.Option("--quiet", hidden=True)] = False,
+) -> bool:
     """Embed a collection's keyframes and build its search index. Incremental."""
     collection = _collection(collection)
     with _locked(collection):
@@ -759,13 +788,18 @@ def index_cmd(
             report = store.sync_tables(conn, config.INGEST_DIR / collection)
             store.register_model(conn, variant, spec.arch, spec.tag, spec.dim)
             todo = store.keyframes_without_vectors(conn, variant)
-            typer.echo(
-                f"collection '{collection}': {report.clips} clips; keyframes "
-                f"+{report.keyframes_added} -{report.keyframes_removed}; "
-                f"{len(todo)} to embed with {variant}"
-            )
+            changed = bool(todo or report.keyframes_added or report.keyframes_removed)
+            if changed or not quiet:
+                typer.echo(
+                    f"collection '{collection}': {report.clips} clips; keyframes "
+                    f"+{report.keyframes_added} -{report.keyframes_removed}; "
+                    f"{len(todo)} to embed with {variant}"
+                )
             if todo:
+                kind = f"embed_per_s:{variant}"
+                typer.echo(f"  embedding: {progress.estimate(kind, len(todo))}")
                 embedder = embed.load_embedder(model, weights, crop=crop)
+                tracker = progress.Tracker(kind, len(todo))
                 done = 0
                 for start in range(0, len(todo), batch):
                     part = todo[start : start + batch]
@@ -775,9 +809,15 @@ def index_cmd(
                         conn, variant, [part[i]["id"] for i in ok], vectors
                     )
                     done += len(ok)
-                    typer.echo(f"  embedded {done}/{len(todo)}", nl=False)
-                    typer.echo("\r", nl=False)
-                typer.echo(f"  embedded {done}/{len(todo)}")
+                    tracker.advance(len(part))
+                    typer.echo(
+                        f"\r  embedded {done}/{len(todo)}, {tracker.left()}    ",
+                        nl=False,
+                    )
+                tracker.finish()
+                typer.echo(
+                    f"\r  embedded {done}/{len(todo)} in {_elapsed(tracker.elapsed)}    "
+                )
             index = store.open_index(
                 conn, index_dir, variant, "float16" if compact else "float32"
             )
@@ -794,14 +834,17 @@ def index_cmd(
 
             retagged, shots_tagged = _update_tags(conn, variant, get_embedder)
             if retagged:
+                changed = True
                 typer.echo(f"  tagged {shots_tagged} shots")
         except (store.StoreError, embed.EmbedError, tags.TagError) as exc:
             log.error("%s", exc)
             raise typer.Exit(code=1) from None
-        typer.echo(
-            f"index ready: {index.size} vectors ({index.vectors.dtype}) "
-            f"in {_elapsed(time.time() - t0)}; {index_dir}"
-        )
+        if changed or not quiet:
+            typer.echo(
+                f"index ready: {index.size} vectors ({index.vectors.dtype}) "
+                f"in {_elapsed(time.time() - t0)}; {index_dir}"
+            )
+        return changed
 
 
 def _update_tags(conn, variant: str, embedder_factory) -> tuple[bool, int]:
@@ -2122,11 +2165,20 @@ def _sync_one(name: str) -> bool:
                     embed.variant_name(model, config.CROP or embed.DEFAULT_CROP)
                 ]
                 compact = {variants[0]: False}
+            quiet = []
             for variant in variants:
                 model, crop = embed.split_variant(variant)
-                index_cmd(
-                    collection=name, model=model, crop=crop, compact=compact[variant]
+                changed = index_cmd(
+                    collection=name,
+                    model=model,
+                    crop=crop,
+                    compact=compact[variant],
+                    quiet=True,
                 )
+                if not changed:
+                    quiet.append(variant)
+            if quiet:
+                typer.echo(f"index '{name}' up to date: {', '.join(quiet)}")
     except typer.Exit as exc:
         return exc.exit_code == 0
     return True
@@ -2404,6 +2456,102 @@ def clean_cmd(
             store.drop_variant(conn, index_dir, variant)
             conn.close()
         typer.echo(f"\nfreed about {_human(total)}")
+
+
+# --- uninstall -------------------------------------------------------------------------------
+
+
+def _created_by_shotseek() -> list[tuple[str, Path]]:
+    """Everything shotseek itself creates, wherever the settings put it."""
+    data = config.DATA_DIR
+    items = [
+        ("caches: keyframes, thumbnails, ingest records and tables", config.CACHE_DIR),
+        ("search indexes (SQLite + matrices)", config.INDEX_DIR),
+        ("exported caption jobs", data / "caption_jobs"),
+        ("collections registry", config.COLLECTIONS_FILE),
+        ("lock files", config.LOCKS_DIR),
+        ("generated shot-detection test clips", config.SHOT_TESTS_DIR / "synth"),
+        ("your edited tag vocabulary", config.TAGS),
+        ("your settings file", config.CONFIG_FILE),
+    ]
+    return [(what, path) for what, path in items if path.exists() or path.is_symlink()]
+
+
+def _never_deleted() -> list[tuple[str, Path]]:
+    keep = [("your clips (default folder)", config.RAW_DIR)]
+    keep += [(f"collection '{n}'", p) for n, p in library.load().items()]
+    if config.HF_HOME.exists():
+        keep.append(("model weights (may be shared with other tools)", config.HF_HOME))
+    return keep
+
+
+@app.command(name="uninstall")
+def uninstall_cmd(
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Really delete (default: only show).")
+    ] = False,
+) -> None:
+    """Remove everything shotseek created, and show what is left to do by hand.
+
+    Your clips and model weights are never deleted. Without --yes nothing is deleted.
+    """
+    try:
+        keep = _never_deleted()
+    except library.LibraryError:
+        keep = [("your clips (default folder)", config.RAW_DIR)]
+    items = _created_by_shotseek()
+    protected = [p.resolve() for _, p in keep if p.exists()]
+
+    def overlaps(path: Path) -> bool:
+        target = path.resolve()
+        return any(
+            target == k or k in target.parents or target in k.parents for k in protected
+        )
+
+    blocked = [(w, p) for w, p in items if overlaps(p)]
+    items = [(w, p) for w, p in items if not overlaps(p)]
+    total = 0
+    typer.echo("created by shotseek:" if items else "nothing created by shotseek found")
+    for what, path in items:
+        size = 0 if path.is_symlink() else _size(path)
+        total += size
+        typer.echo(f"  {_human(size):>9}  {path}  - {what}")
+    for what, path in blocked:
+        typer.echo(f"  kept: {path}  - {what}; it overlaps your clips or models")
+    typer.echo("never deleted:")
+    for what, path in keep:
+        typer.echo(f"  {path}  - {what}")
+
+    if yes and items:
+        names = sorted(set(library.indexed()))
+        with contextlib.ExitStack() as stack:
+            for name in names:  # not while a sync or index is running
+                stack.enter_context(_locked(name))
+            for _, path in items:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()  # a link is removed, never what it points to
+                else:
+                    shutil.rmtree(path)
+        typer.echo(f"\ndeleted about {_human(total)}")
+    elif items:
+        typer.echo(f"\nwould free about {_human(total)}; nothing deleted (add --yes)")
+
+    typer.echo("\nleft for you to do (shotseek cannot remove itself):")
+    venv = Path(sys.prefix)
+    typer.echo(f"  - delete the project folder, or just its environment: {venv}")
+    env = sorted(v for v in os.environ if v.startswith("SHOTSEEK_"))
+    if env:
+        typer.echo(
+            f"  - remove these from your shell profile (e.g. ~/.zshenv): {', '.join(env)}"
+        )
+    typer.echo(
+        "  - optional: 'uv cache prune' frees uv's cache of packages no project uses "
+        "(the cache is shared by all your uv projects)"
+    )
+    typer.echo(
+        "  - developers only: 'uv run pre-commit uninstall' (git hook) and "
+        "~/.cache/pre-commit (hook tools)"
+    )
 
 
 if __name__ == "__main__":
