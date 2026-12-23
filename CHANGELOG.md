@@ -6,6 +6,54 @@ follow [Semantic Versioning](https://semver.org/) from the first release.
 
 ## [Unreleased]
 
+### M5: library management
+
+#### Added
+- `shotseek.toml` settings file (paths, default collection, model, crop, tag source, device,
+  video types), read with `tomllib`; precedence: option > environment variable > file >
+  default. `shotseek config` shows each value and its source; `--init` writes a commented
+  template. Invalid values stop every command with a clear message; unknown keys warn.
+- Collections registry in `data/collections.toml`: `shotseek collections add|list|remove`.
+  `add` refuses missing, unreadable, duplicate and overlapping folders and folders inside
+  shotseek's data folder; writes are atomic and verified by reading back.
+- Default collection: option, setting, the only registered collection, else `raw`.
+  Collection names that could leave the data folder are refused.
+- `search --collection a --collection b` and `--all`, merged by score; refused when the
+  collections use different model variants.
+- Include/exclude rules per collection (`collections exclude|include|rules`), gitignore-style
+  patterns; a user-placed `.shotseekignore` is read but never written. `ingest --dry-run`.
+- Folders the system cannot open are reported (with a per-system hint) instead of skipped
+  silently; `collections add` checks that a folder can be opened.
+- `shotseek sync [--all] [--watch SECONDS]`: ingest then index every model variant in use,
+  reusing each collection's last ingest options; `--watch` polls for changed files.
+- `replaced` status (same path, new content) and `excluded` (on record, now left out by rules).
+- Per-collection OS file locks for `ingest`, `index`, `sync` and `clean`.
+- `shotseek clean`: data of clips that are gone, keyframes no collection uses, stale search
+  matrices; `--variant`, `--purge`; dry run by default, all-or-nothing path check, skips
+  collections whose folder is missing or whose clips mostly look gone (`--force`).
+- Estimates before long ingest and embedding runs (remembered per machine in
+  `data/cache/speed.json`) and time left while they run.
+- `shotseek uninstall`: lists and (with `--yes`) removes everything shotseek created; never
+  clips, collection folders, model weights or downloaded test films; prints the manual steps.
+- `doctor` shows the settings file.
+
+#### Changed
+- Unchanged files (same size and modification time) are no longer re-read to fingerprint
+  them (`data/cache/ingest/<name>/fingerprints.json`); `--force` reads everything again.
+- `sync` and `--watch` print one line per collection when the index needed no work.
+- Folder walking uses `os.walk` with error reporting instead of `Path.rglob` (which skips
+  unreadable folders silently); about as fast on an 18,000-file tree.
+
+#### Fixed
+- Tests could reach the developer's real data folder when a test forgot to move one path;
+  every data path now starts in a temporary folder for every test.
+
+#### Decided by measurement
+- Search results and speed unchanged: the held-out evaluation gave identical numbers after
+  each step (mAP 0.915 / 0.690 / 0.896) and search stayed at about 86 ms on the demo set.
+- Packed thumbnails deferred to M6: nothing reads thumbnails before the UI, and one file per
+  thumbnail is fine at tens of thousands of clips.
+
 ### M4.5: optional VLM captions
 
 #### Added

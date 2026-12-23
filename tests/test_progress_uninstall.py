@@ -259,3 +259,10 @@ def test_uninstall_names_shotseek_environment_variables(installed, monkeypatch):
     monkeypatch.setenv("SHOTSEEK_MODEL", "clip-l14")
     result = runner.invoke(app, ["uninstall"])
     assert "SHOTSEEK_MODEL" in result.output
+
+
+def test_uninstall_lists_each_kept_folder_once(installed):
+    library.add("raw", config.RAW_DIR)  # the default folder, also registered
+    result = runner.invoke(app, ["uninstall"])
+    assert result.output.count(str(config.RAW_DIR)) == 1
+    assert "your clips (default folder); collection 'raw'" in result.output

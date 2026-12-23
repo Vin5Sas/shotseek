@@ -2519,8 +2519,11 @@ def uninstall_cmd(
     for what, path in blocked:
         typer.echo(f"  kept: {path}  - {what}; it overlaps your clips or models")
     typer.echo("never deleted:")
+    merged: dict[Path, list[str]] = {}  # one line per folder, however many roles
     for what, path in keep:
-        typer.echo(f"  {path}  - {what}")
+        merged.setdefault(path, []).append(what)
+    for path, roles in merged.items():
+        typer.echo(f"  {path}  - {'; '.join(roles)}")
 
     if yes and items:
         names = sorted(set(library.indexed()))

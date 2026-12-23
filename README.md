@@ -10,9 +10,9 @@ shotseek splits each clip into shots, saves representative keyframes, embeds the
 CLIP-family models, stores everything in SQLite, and searches the embeddings exactly with numpy.
 
 > **Status: in development.** Ingest, indexing, text and image search, exclusions,
-> automatic tags and optional captions from a vision-language model work from the command
-> line. Library management, a Gradio UI and a larger
-> evaluation are next. See [Roadmap](#roadmap).
+> automatic tags, optional captions from a vision-language model and library management
+> (collections, sync, clean, uninstall) work from the command line. A Gradio UI and a
+> larger evaluation are next. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -26,8 +26,15 @@ CLIP-family models, stores everything in SQLite, and searches the embeddings exa
   with a 480-pixel short edge at JPEG quality 85 (both adjustable), plus small thumbnails.
 - **The whole frame is seen:** CLIP models take square images, so wide frames are covered by
   overlapping squares (three for 16:9) whose vectors are averaged (`multicrop`, the default).
-- **Incremental ingest and indexing:** re-runs skip unchanged clips, notice renamed or moved
-  files, re-process clips when settings change, and embed only keyframes without vectors.
+- **Incremental ingest and indexing:** re-runs skip unchanged clips without reading them again,
+  notice renamed, moved, replaced and duplicate files, re-process clips when settings change,
+  and embed only keyframes without vectors.
+- **A library, not just a folder:** name folders once as collections, leave out proxies or
+  renders with include/exclude rules, search several collections at once, keep everything up
+  to date with `shotseek sync` (optionally watching for changes), and free space with
+  `shotseek clean`. Long jobs show an estimate first and the time left while they run.
+- **Full control:** settings in one readable file (`shotseek.toml`), every deletion shown before
+  it happens, and `shotseek uninstall` removes everything shotseek created and nothing else.
 - **Exact search:** a query is compared with every keyframe; results are ranked shots with
   timecodes. About 20 ms per million keyframes on an Apple M5 Pro.
 - **Queries in plain words, pictures or examples:** a description, things to exclude
@@ -55,14 +62,13 @@ CLIP ViT-B/32 weights (see [Models](#models)).
 git clone https://github.com/Vin5Sas/shotseek.git && cd shotseek
 uv sync                                          # creates .venv with the locked dependencies
 uv run shotseek doctor                           # checks Python, packages, device, ffmpeg, paths
-uv run shotseek ingest --media /path/to/clips    # shots, keyframes and tables
-uv run shotseek index --collection clips         # embeds keyframes, tags shots, builds the index
-uv run shotseek search "a bonfire at night" --collection clips
+uv run shotseek collections add clips /path/to/clips   # name the folder once (nothing is read yet)
+uv run shotseek sync                             # shots, keyframes, embeddings and tags
+uv run shotseek search "a bonfire at night"
 ```
 
-A **collection** is one ingested folder, named after the folder by default (`clips` above).
-Each collection has its own index in `data/index/<collection>/`. Re-running any command only
-processes what changed.
+A **collection** is a named folder of clips (subfolders included). Each collection has its own
+index in `data/index/<collection>/`. Re-running any command only processes what changed.
 
 ## Searching
 
@@ -162,6 +168,89 @@ shared words. So captions are used where they help, as filters, and CLIP does th
 The prompt was refined on these same 35 clips, so the tag numbers are somewhat optimistic;
 the M7 evaluation re-tests on new clips.
 
+## Collections and settings
+
+```bash
+shotseek collections add stock /Volumes/Footage/stock   # register a folder (checks it can be opened)
+shotseek collections list                                # sizes, models, folders; * marks the default
+shotseek collections exclude stock '**/proxies/**'       # leave folders or files out
+shotseek collections include stock '**/plates/**'        # or use only matching ones
+shotseek collections rules stock                         # the rules and what they keep or skip
+shotseek collections remove stock                        # forget the name; clips and data are kept
+```
+
+- **Rules** are gitignore-style patterns relative to the collection folder: `proxies` (that
+  name at any depth), `SEQ010/sh040/old_plates` (that exact folder), `**/plates/**`
+  (everything inside any `plates` folder), `*_proxy.*` (files like `a_proxy.mov`); a trailing
+  `/` matches folders only. They are stored in `data/collections.toml`. A `.shotseekignore`
+  file you place in a collection folder (one pattern per line) is read too; shotseek never
+  creates or edits it.
+- `shotseek ingest --dry-run` shows what would be processed and what is skipped, by rule.
+- **Folders the system refuses to open are reported, never silently skipped**, with a hint
+  (on macOS: System Settings > Privacy & Security > Files and Folders).
+- **Several collections:** `search --collection a --collection b`, or `--all`. Results show
+  `collection/file`; all must be indexed with the same model and crop, since scores are only
+  comparable within one model.
+
+**Settings** live in `shotseek.toml` in the project folder (`shotseek config --init` writes a
+commented template; it is git-ignored because it holds your paths). Each value comes from,
+in order: a command-line option, an environment variable (`SHOTSEEK_MODEL`, ...), the file, or
+shotseek's default. `shotseek config` shows every value and where it came from.
+
+```toml
+[search]
+model = "clip-b32"        # no more --model on every search
+collection = "stock"      # used when --collection is not given
+```
+
+The file is read as data only (Python's `tomllib`); a typo in a value stops shotseek with a
+clear message instead of being ignored.
+
+## Keeping up to date
+
+```bash
+shotseek sync                       # ingest new or changed clips, then index them (every model in use)
+shotseek sync --all --watch 60      # keep checking every 60 s; stop with Ctrl+C
+shotseek clean                      # what could be freed; add --yes to delete
+```
+
+- **sync** reuses the ingest options you last used for each collection and keeps every model
+  variant the collection is indexed with up to date. Unchanged files are recognised by size
+  and modification time and are not read again.
+- **--watch** polls (it works the same on every system and on network drives) and prints its
+  process ID with how to stop it: Ctrl+C, or `kill PID` (`kill -9 PID` to force).
+- **Statuses:** `new`, `unchanged`, `moved` (same content, new path), `replaced` (same path,
+  new content), `duplicate` (same content as another file: stored once), `missing`, `excluded`.
+- **One writer per collection:** `ingest`, `index`, `sync` and `clean` take a lock, so two
+  shotseek processes never update the same collection at once. The operating system releases
+  it even after a crash.
+- **clean** removes data of clips that are gone, keyframes no collection uses and old search
+  files; `--variant MODEL --collection NAME` removes one model variant; `--purge NAME` removes
+  everything of a collection you have removed from the registry. It only ever deletes inside
+  `data/`, checks every path before deleting any, and skips a collection whose folder is
+  missing (drive not connected) or whose clips mostly look gone (unless `--force`).
+- **Estimates:** before a long ingest or embedding run shotseek prints how long it should take
+  on this machine (from its remembered speed), then shows the time left as it goes.
+
+Measured on synthetic libraries (Linux, files in memory): an unchanged sync of 10,000 clips
+took 2.0 s and read no files; 300 clips of 2.6 MB took 0.05 s instead of 0.68 s. Search stays
+at about 20 ms per million keyframes on an Apple M5 Pro (`python -m shotseek.bench`).
+
+## Uninstall
+
+```bash
+shotseek uninstall          # lists everything shotseek created, with sizes; deletes nothing
+shotseek uninstall --yes    # deletes it
+```
+
+It removes `data/cache`, `data/index`, `data/caption_jobs`, `data/collections.toml`,
+`data/locks`, generated test clips, `tags.toml` and `shotseek.toml` (wherever your settings put
+them). It **never** deletes your clips, registered collection folders, model weights or
+downloaded test films, keeps anything that overlaps them, and removes a symbolic link without
+touching what it points to. It then lists what only you can do: delete the project folder (or
+its `.venv`), remove any `SHOTSEEK_*` lines from your shell profile, and optionally
+`uv cache prune`.
+
 ## Commands
 
 | Command | What it does |
@@ -169,9 +258,14 @@ the M7 evaluation re-tests on new clips.
 | `shotseek doctor` | Check the environment: Python, packages, compute device, ffmpeg, paths |
 | `shotseek probe --media DIR [--save]` | Resolution, frame rate, duration, orientation of every video |
 | `shotseek shots --media DIR [--keyframes]` | Detect shots (quick check; nothing saved unless `--keyframes`) |
-| `shotseek ingest --media DIR` | Incremental ingest: probe, shots, keyframes, tables |
+| `shotseek ingest [--collection NAME] [--dry-run]` | Incremental ingest: probe, shots, keyframes, tables |
+| `shotseek sync [--all] [--watch SECONDS]` | Ingest and index in one step; optionally keep watching |
+| `shotseek collections add\|list\|remove\|exclude\|include\|rules` | Named folders and their rules (see [Collections](#collections-and-settings)) |
+| `shotseek clean [--yes] [--variant M] [--purge NAME]` | Free space: shows first, deletes with `--yes` |
+| `shotseek config [--init]` | Every setting and where it came from; write a template |
+| `shotseek uninstall [--yes]` | Remove everything shotseek created (see [Uninstall](#uninstall)) |
 | `shotseek index [--collection NAME] [--model NAME]` | Embed new keyframes, tag shots, build the search index |
-| `shotseek search ["TEXT"] [--image P] [--like C] [--tag T] [--with-captions]` | Ranked shots matching a query (see [Searching](#searching)) |
+| `shotseek search ["TEXT"] [--image P] [--like C] [--tag T] [--all] [--with-captions]` | Ranked shots matching a query (see [Searching](#searching)) |
 | `shotseek tags [--init]` | Show each shot's tags, or write an editable vocabulary |
 | `shotseek evaluate [--exclusions] [--tags] [--holdout CSV]` | Score search (Recall@K, MRR), exclusions (mAP), tags, or CLIP vs captions on held-out queries |
 | `shotseek captions export\|import\|list\|drop` | Exchange caption files with a VLM tool of your choice (see [Captions](#captions-optional)) |
@@ -188,8 +282,9 @@ Add `--help` to any command for its options. Useful ones:
 - `index --compact` / `search --compact`: a float16 search matrix, half the disk and memory,
   a little slower.
 
-Paths default to the project's `data/` folder and can be overridden with environment variables
-(`SHOTSEEK_ROOT`, `SHOTSEEK_RAW`, `SHOTSEEK_MANIFEST`, `SHOTSEEK_MODEL`, `SHOTSEEK_TAGS`, ...).
+Paths and defaults can be set in `shotseek.toml` or with environment variables
+(`SHOTSEEK_DATA`, `SHOTSEEK_RAW`, `SHOTSEEK_MODEL`, `SHOTSEEK_CROP`, ...); `shotseek config`
+lists them all.
 
 ## Models
 
@@ -208,8 +303,9 @@ HF_HUB_OFFLINE=0 uv run hf download laion/CLIP-ViT-B-32-laion2B-s34B-b79K open_c
 
 A collection can hold vectors from several models and crop methods side by side, stored as
 **variants** named `<model>+<crop>` (`clip-b32+multicrop`; a plain `clip-b32` is the centre
-crop). `search` uses `--model` (and `--crop`), else `$SHOTSEEK_MODEL`, else the collection's
-only model, preferring the default crop; when several remain it asks you to choose.
+crop). `search` uses `--model` (and `--crop`), else the setting (`shotseek.toml` or
+`$SHOTSEEK_MODEL`), else the collection's only model, preferring the default crop; when
+several remain it asks you to choose.
 
 How the default crop was chosen (`shotseek evaluate`, 35 descriptions, ViT-B/32):
 `multicrop` and `center` tie at Recall@1 0.97 / MRR 0.986, `pad` scores 0.94 / 0.967.
@@ -222,8 +318,12 @@ nearly saturated, so the comparison will be repeated on harder queries.
 shotseek/
   src/shotseek/        the package
     cli.py             command-line interface (Typer)
-    config.py          paths and settings, overridable by environment variables
-    media.py           finding videos, file-name normalisation, content fingerprints (clip_id)
+    config.py          settings: shotseek.toml, environment variables, defaults
+    library.py         collections registry (data/collections.toml) and their rules
+    scan.py            walking a collection: include/exclude rules, unreadable folders
+    locks.py           one writer per collection (OS file locks)
+    progress.py        estimates and time left, remembered speeds
+    media.py           video file types, file-name normalisation, content fingerprints (clip_id)
     probe.py           ffprobe wrapper: exact frame rate, rotation, orientation, VFR
     shots.py           shot detection (PySceneDetect)
     keyframes.py       keyframe selection (sharpness), thumbnails, atomic JPEG writes (OpenCV)
@@ -246,6 +346,8 @@ shotseek/
     cache/             keyframes, thumbnails, ingest records and tables (not committed)
     index/             per collection: shotseek.db (SQLite) + search matrices (not committed)
     caption_jobs/      exported caption jobs (not committed: they hold absolute paths)
+    collections.toml   registered collections and their rules (not committed)
+    locks/             lock files of collections being updated (not committed)
     tags.toml          your edited tag vocabulary, if any (not committed)
 ```
 
@@ -258,7 +360,13 @@ shotseek is meant to be safe to point at any folder and to run on a studio machi
 - **Offline:** shotseek makes no network connections. Models are read from local
   `.safetensors` files only (no pickled code); downloads are always commands you run yourself.
 - **Your media is read-only:** files are never renamed, moved or modified, and file names
-  are never passed through a shell.
+  are never passed through a shell. shotseek writes only inside its data folder; `clean` and
+  `uninstall` check every path before deleting anything and never follow symbolic links.
+- **Permissions are respected:** a folder the system refuses to open is reported and skipped;
+  shotseek never tries to get around a refusal (no `sudo`, no permission changes).
+- **Settings and registries are data:** `shotseek.toml`, `collections.toml` and
+  `.shotseekignore` are parsed as TOML or plain patterns, never executed; patterns cannot
+  point outside a collection (`..` and absolute paths elsewhere are refused).
 - **Imported files are data:** caption results, manifests and images are size-limited and
   validated before use; nothing in them is ever executed.
 - **If you run a captioning server** for `captions export`: bind it to this machine only
@@ -299,6 +407,12 @@ descriptions, schemas and answer keys. Clips with unknown licences are never inc
 - **Clip fingerprints** read the file size plus the first and last MiB, so two files of identical
   size and identical ends but different middles would share an ID. This is very unlikely for
   camera footage.
+- **Unchanged files are recognised by size and modification time.** A tool that rewrites a
+  file keeping both identical would go unnoticed; `ingest --force` reads every file again.
+- **--watch polls** rather than receiving file-system events: changes are picked up within one
+  interval, and each check lists the collection's folders (cheap, but not free on huge trees).
+- **Search shows one path for duplicates:** identical copies are stored once and found under
+  the first path.
 
 ## Development
 
@@ -325,8 +439,8 @@ housekeeping. See [CHANGELOG.md](CHANGELOG.md) for progress by milestone.
 - [x] M4 smarter queries: whole-frame crops, exclusions, image and example queries, automatic tags
 - [x] M4.5 optional captions from any vision-language model: file exchange, strict import,
   caption tags, keyword search (measured; opt-in)
-- [ ] M5 library management: several folders searched together, ignore rules, sync, a
-  `shotseek.toml` settings file (default model, tag sources)
+- [x] M5 library management: settings file, collections with include/exclude rules,
+  multi-collection search, sync and watch, clean, estimates and time left, uninstall
 - [ ] M6 Gradio UI (local only)
 - [ ] M7 evaluation and a calibration bench: harder queries, compare models, crops and caption
   sets on your own sample and apply the winners; CLIP vs SigLIP 2; caption text embeddings
