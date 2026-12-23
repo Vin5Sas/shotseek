@@ -132,7 +132,12 @@ def test_settings_problems_stop_other_commands(monkeypatch):
 def test_add_list_remove_and_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "RAW_DIR", tmp_path / "data" / "raw")
-    odd = tmp_path / 'clips "quoted" \\ \u00fcn\u00efcode'
+    # Characters that need escaping in TOML. Windows forbids '"' and uses '\\' as its
+    # separator, so there the backslashes come from the path itself (C:\\Users\\...).
+    if os.name == "nt":
+        odd = tmp_path / "clips [it's] \u00fcn\u00efcode"
+    else:
+        odd = tmp_path / 'clips "quoted" \\ \u00fcn\u00efcode'
     odd.mkdir()
     other = tmp_path / "other"
     other.mkdir()
