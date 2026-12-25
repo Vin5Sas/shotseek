@@ -23,7 +23,10 @@ import csv
 import json
 import os
 import re
+import secrets
 import sqlite3
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -36,6 +39,10 @@ log = get_logger(__name__)
 
 DB_NAME = "shotseek.db"
 SCHEMA_VERSION = 1
+# How to upgrade a database from version N to N+1, keyed by N. A future change that
+# needs new tables or columns adds a step here and bumps SCHEMA_VERSION, so an existing
+# library is upgraded in place (after a backup) instead of being rebuilt.
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
 CHUNK_BYTES = 32 * 1024 * 1024  # float32 working memory per search chunk
 MATRIX_DTYPES = {"float32": (np.float32, "f32"), "float16": (np.float16, "f16")}
 BUILD_BATCH = 8192
@@ -167,7 +174,7 @@ class StoreError(RuntimeError):
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
-    """Open (and if needed create) the database."""
+    """Open (and if needed create or upgrade) the database."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["path"]
@@ -177,20 +184,79 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute(
         "PRAGMA journal_mode = WAL"
     )  # crash-safe; readers don't block the writer
-    conn.executescript(SCHEMA)
-    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    if row is None:
-        conn.execute(
-            "INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
-        )
-        conn.commit()
-    elif int(row["value"]) != SCHEMA_VERSION:
+    try:
+        # Check the version before creating anything, so a database made by a newer
+        # shotseek is never touched.
+        has_meta = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+        ).fetchone()
+        if has_meta:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is not None:
+                _upgrade(conn, db_path, int(row["value"]))
+        conn.executescript(SCHEMA)
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+            )
+            conn.commit()
+    except BaseException:
         conn.close()
-        raise StoreError(
-            f"{db_path}: schema version {row['value']}, expected {SCHEMA_VERSION}; "
-            "delete the index folder and run 'shotseek index' again"
-        )
+        raise
     return conn
+
+
+def _upgrade(conn: sqlite3.Connection, db_path: Path, version: int) -> None:
+    """Bring an older database up to SCHEMA_VERSION, one step at a time.
+
+    A copy is made first (index.db.v<N>.bak, next to it). All steps run in one
+    transaction: if any fails, the database is left exactly as it was.
+    """
+    if version == SCHEMA_VERSION:
+        return
+    if version > SCHEMA_VERSION:
+        raise StoreError(
+            f"{db_path}: made by a newer shotseek (schema version {version}, this one "
+            f"knows up to {SCHEMA_VERSION}); update shotseek. Nothing was changed."
+        )
+    steps = [MIGRATIONS.get(v) for v in range(version, SCHEMA_VERSION)]
+    if None in steps:
+        raise StoreError(
+            f"{db_path}: schema version {version}, expected {SCHEMA_VERSION}, and no "
+            "upgrade exists; delete the index folder and run 'shotseek index' again"
+        )
+    backup = db_path.with_name(f"{db_path.name}.v{version}.bak")
+    copy = sqlite3.connect(backup)
+    try:
+        conn.backup(copy)
+    finally:
+        copy.close()
+    try:
+        conn.execute("BEGIN")
+        for step in steps:
+            step(conn)
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+            (str(SCHEMA_VERSION),),
+        )
+        conn.execute("COMMIT")
+    except Exception as exc:
+        conn.execute("ROLLBACK")
+        raise StoreError(
+            f"{db_path}: upgrade from schema version {version} failed ({exc}); the "
+            f"database was not changed. A copy is at {backup.name}"
+        ) from exc
+    log.info(
+        "upgraded %s to schema version %d (backup: %s)",
+        db_path.name,
+        SCHEMA_VERSION,
+        backup.name,
+    )
 
 
 def _read_csv(path: Path) -> list[dict]:
@@ -508,7 +574,17 @@ def _matrix_paths(
     )
 
 
+STALE_TMP_S = 3600  # a build's temporary file older than this was left by a crash
+
+
 def _remove_old_matrices(index_dir: Path, model: str, keep: set[Path]) -> None:
+    now = time.time()
+    for tmp in index_dir.glob(f".{model}.g*.tmp"):
+        try:
+            if now - tmp.stat().st_mtime > STALE_TMP_S:
+                tmp.unlink()
+        except OSError:
+            pass
     for path in index_dir.glob(f"{model}.g*.npy"):
         if path not in keep:
             try:
@@ -522,55 +598,87 @@ def _remove_old_matrices(index_dir: Path, model: str, keep: set[Path]) -> None:
 def build_matrix(
     conn: sqlite3.Connection, index_dir: Path, model: str, dtype: str = "float32"
 ) -> tuple[Path, Path]:
-    """Write the model's search matrix and ID list from SQLite, in batches."""
+    """Write the model's search matrix and ID list from SQLite, in batches.
+
+    Safe to run while others search or build: files are written under unique
+    temporary names and renamed into place, and each generation has its own file
+    names, so a reader never sees a half-written matrix.
+    """
     index_dir.mkdir(parents=True, exist_ok=True)
-    # One transaction = one consistent snapshot of the vectors, even if a writer is busy.
-    conn.execute("BEGIN")
+    tmp_vec = tmp_ids = None
     try:
-        info = model_info(conn, model)
-        dim, generation = info["dim"], info["generation"]
-        n = conn.execute(
-            "SELECT COUNT(*) FROM embeddings WHERE model = ?", (model,)
-        ).fetchone()[0]
-        vec_path, ids_path = _matrix_paths(index_dir, model, generation, dtype)
-        np_dtype = MATRIX_DTYPES[dtype][0]
-        tmp_vec = vec_path.with_name(f".{vec_path.name}.tmp")
-        tmp_ids = ids_path.with_name(f".{ids_path.name}.tmp")
-        ids = np.empty(n, dtype=np.int64)
-        matrix = (
-            np.lib.format.open_memmap(
-                tmp_vec, mode="w+", dtype=np_dtype, shape=(n, dim)
+        # One transaction = one consistent snapshot of the vectors, even if a writer
+        # is busy.
+        conn.execute("BEGIN")
+        try:
+            info = model_info(conn, model)
+            dim, generation = info["dim"], info["generation"]
+            n = conn.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE model = ?", (model,)
+            ).fetchone()[0]
+            vec_path, ids_path = _matrix_paths(index_dir, model, generation, dtype)
+            np_dtype = MATRIX_DTYPES[dtype][0]
+            # Unique names: two processes (the UI and a CLI search, say) or threads may
+            # build the same matrix at once and must never write into each other's file.
+            tag = f"{os.getpid()}.{secrets.token_hex(4)}"
+            tmp_vec = vec_path.with_name(f".{vec_path.name}.{tag}.tmp")
+            tmp_ids = ids_path.with_name(f".{ids_path.name}.{tag}.tmp")
+            ids = np.empty(n, dtype=np.int64)
+            matrix = (
+                np.lib.format.open_memmap(
+                    tmp_vec, mode="w+", dtype=np_dtype, shape=(n, dim)
+                )
+                if n
+                else None
             )
-            if n
-            else None
-        )
-        cursor = conn.execute(
-            "SELECT keyframe_id, vector FROM embeddings WHERE model = ? ORDER BY keyframe_id",
-            (model,),
-        )
-        row = 0
-        while batch := cursor.fetchmany(BUILD_BATCH):
-            block = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.float32)
-            matrix[row : row + len(batch)] = block.reshape(len(batch), dim)
-            ids[row : row + len(batch)] = [r[0] for r in batch]
-            row += len(batch)
+            cursor = conn.execute(
+                "SELECT keyframe_id, vector FROM embeddings WHERE model = ? "
+                "ORDER BY keyframe_id",
+                (model,),
+            )
+            row = 0
+            while batch := cursor.fetchmany(BUILD_BATCH):
+                block = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.float32)
+                matrix[row : row + len(batch)] = block.reshape(len(batch), dim)
+                ids[row : row + len(batch)] = [r[0] for r in batch]
+                row += len(batch)
+        finally:
+            conn.execute("COMMIT")
+        if (
+            matrix is None
+        ):  # no vectors: a valid empty matrix (empty files can't be mapped)
+            with open(tmp_vec, "wb") as f:
+                np.save(f, np.empty((0, dim), dtype=np_dtype), allow_pickle=False)
+        else:
+            matrix.flush()
+            del matrix
+        with open(tmp_ids, "wb") as f:
+            np.save(f, ids, allow_pickle=False)
+        _move_into_place(tmp_ids, ids_path)
+        _move_into_place(tmp_vec, vec_path)
     finally:
-        conn.execute("COMMIT")
-    if (
-        matrix is None
-    ):  # no vectors: a valid empty matrix (an empty file cannot be mapped)
-        with open(tmp_vec, "wb") as f:
-            np.save(f, np.empty((0, dim), dtype=np_dtype), allow_pickle=False)
-    else:
-        matrix.flush()
-        del matrix
-    with open(tmp_ids, "wb") as f:
-        np.save(f, ids, allow_pickle=False)
-    os.replace(tmp_vec, vec_path)
-    os.replace(tmp_ids, ids_path)
+        for tmp in (tmp_vec, tmp_ids):  # left only if something failed or was redundant
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
     _remove_old_matrices(index_dir, model, keep={vec_path, ids_path})
     log.debug("built %s: %d x %d %s", vec_path.name, n, dim, dtype)
     return vec_path, ids_path
+
+
+def _move_into_place(tmp: Path, final: Path) -> None:
+    """Rename tmp to final; if another build already put the same file there, keep it.
+
+    Same generation means same content, so either copy is right. On Windows a file
+    that another process has memory-mapped cannot be replaced, which is fine here.
+    """
+    try:
+        os.replace(tmp, final)
+    except PermissionError:
+        if not final.is_file():
+            raise
 
 
 def open_index(
@@ -579,23 +687,40 @@ def open_index(
     """The model's search index, rebuilt first if the vectors changed since the last build.
 
     dtype: "float32" (fastest) or "float16" (half the disk and memory, slower).
+    If a sync replaces the matrix between reading its name and opening it, the newer
+    one is opened instead (a few attempts).
     """
     if dtype not in MATRIX_DTYPES:
         raise StoreError(
             f"unknown matrix type {dtype!r}; use one of {', '.join(MATRIX_DTYPES)}"
         )
-    info = model_info(conn, model)
-    vec_path, ids_path = _matrix_paths(index_dir, model, info["generation"], dtype)
-    if not (vec_path.is_file() and ids_path.is_file()):
-        vec_path, ids_path = build_matrix(conn, index_dir, model, dtype)
-    try:
-        vectors = np.load(vec_path, mmap_mode="r", allow_pickle=False)
-    except ValueError:  # zero rows: nothing to map, load the (empty) array directly
-        vectors = np.load(vec_path, allow_pickle=False)
-    ids = np.load(ids_path, allow_pickle=False)
-    if vectors.shape[1:] != (info["dim"],):
-        raise StoreError(f"{vec_path.name}: unexpected shape {vectors.shape}")
-    return MatrixIndex(vectors, ids)
+    for _ in range(OPEN_ATTEMPTS):
+        info = model_info(conn, model)
+        vec_path, ids_path = _matrix_paths(index_dir, model, info["generation"], dtype)
+        try:
+            if not (vec_path.is_file() and ids_path.is_file()):
+                vec_path, ids_path = build_matrix(conn, index_dir, model, dtype)
+            try:
+                vectors = np.load(vec_path, mmap_mode="r", allow_pickle=False)
+            except (
+                ValueError
+            ):  # zero rows: nothing to map, load the empty array directly
+                vectors = np.load(vec_path, allow_pickle=False)
+            ids = np.load(ids_path, allow_pickle=False)
+        except FileNotFoundError:
+            log.debug(
+                "%s was replaced while opening; trying the newer one", vec_path.name
+            )
+            continue
+        if vectors.shape[1:] != (info["dim"],) or len(ids) != len(vectors):
+            raise StoreError(f"{vec_path.name}: unexpected shape {vectors.shape}")
+        return MatrixIndex(vectors, ids)
+    raise StoreError(
+        f"the {model} index kept changing while opening it; try the search again"
+    )
+
+
+OPEN_ATTEMPTS = 3
 
 
 # --- search ----------------------------------------------------------------------------------

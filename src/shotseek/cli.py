@@ -574,6 +574,7 @@ def ingest_cmd(
             "updated",
             "replaced",
             "error",
+            "copying",
         ):
             job["i"] += 1
             job["tracker"].advance(job["sizes"][key])
@@ -612,6 +613,11 @@ def ingest_cmd(
         typer.echo(
             f"  {len(report.excluded)} clip(s) ingested before are now excluded by rules "
             "(records kept; left out of the tables)"
+        )
+    if report.copying:
+        typer.echo(
+            f"  {len(report.copying)} clip(s) still being copied: run 'shotseek sync' "
+            "again when the copy is done (or use 'sync --watch')"
         )
     counts = ", ".join(f"{n} {s}" for s, n in sorted(report.counts.items()))
     typer.echo(

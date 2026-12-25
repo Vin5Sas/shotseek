@@ -8,6 +8,8 @@ Incremental. Each clip gets one JSON record, named by its content fingerprint
   updated    settings changed, or --force       -> processed again
   duplicate  same content as another file       -> skipped
   error      could not be read                  -> reported, the rest continue
+  copying    still being written (e.g. a copy   -> skipped this run, picked up by the
+             in progress)                          next sync; an older version stays
 Records whose clip is no longer on disk are reported as missing, never deleted.
 
 The records are then flattened into three tidy tables, linked by clip_id:
@@ -21,6 +23,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -34,6 +37,13 @@ from shotseek.shots import ShotSettings
 log = get_logger(__name__)
 
 RECORD_VERSION = 1  # bump when the record layout or processing logic changes
+
+# A file modified less than this many seconds ago is treated as still being copied and
+# left for the next sync. Copy tools (Finder, cp, Explorer) keep updating the
+# modification time while they write, so a finished copy goes quiet. Files that look
+# settled but still change while being processed are caught by a second check.
+SETTLE_S = 10.0
+COPYING = "still being copied; will be picked up by the next sync"
 
 
 @dataclass(frozen=True)
@@ -58,6 +68,7 @@ class IngestReport:
     excluded: list[str] = field(
         default_factory=list
     )  # on record, now excluded by rules
+    copying: list[str] = field(default_factory=list)  # skipped: still being written
 
     def add(self, status: str) -> None:
         self.counts[status] = self.counts.get(status, 0) + 1
@@ -165,6 +176,7 @@ def ingest(
     videos: list[Path] | None = None,
     excluded: set[str] | frozenset = frozenset(),
     on_plan: Callable[[list[tuple[str, int]]], None] | None = None,
+    settle_s: float | None = None,
 ) -> IngestReport:
     """Ingest videos under root. on_clip(status, path, detail) reports progress.
 
@@ -176,7 +188,12 @@ def ingest(
     Fingerprints are reused for files whose size and modification time are unchanged
     since the last run (kept in <out_dir>/fingerprints.json), so an unchanged library
     is not re-read; --force fingerprints every file again.
+
+    settle_s: files modified more recently than this are skipped as still being copied
+    (default SETTLE_S). A file that changes while it is processed is skipped too, so a
+    half-copied clip is never indexed.
     """
+    settle = SETTLE_S if settle_s is None else settle_s
     settings = settings or IngestSettings()
     sid = settings.settings_id()
     records_dir = out_dir / "records"
@@ -195,6 +212,10 @@ def ingest(
         if on_clip:
             on_clip(status, key, detail)
 
+    def still_copying(key: str) -> None:
+        report.copying.append(key)
+        note("copying", key, COPYING)
+
     # Pass 1: fingerprint every file. Identical files share one clip ID; the copy
     # already on record (if any) stays the primary, the others are duplicates.
     known = {} if force else _load_fingerprints(out_dir)
@@ -208,6 +229,10 @@ def ingest(
             cached = known.get(key)
             if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
                 cid = cached[2]
+            elif abs(time.time() - st.st_mtime) < settle:
+                # abs(): a network drive whose clock runs slightly ahead counts too
+                still_copying(key)
+                continue
             else:
                 cid = media.clip_id(path)
                 report.fingerprinted += 1
@@ -254,8 +279,18 @@ def ingest(
         try:
             record = process_clip(path, root, cid, settings, cache_dir)
         except (probe.ProbeError, shots.ShotError, RuntimeError, OSError) as exc:
+            if _changed(path, fingerprints[key]):  # a half-written file fails to decode
+                del fingerprints[key]
+                still_copying(key)
+                continue
             report.errors.append(str(exc))
             note("error", key, str(exc))
+            continue
+        if _changed(
+            path, fingerprints[key]
+        ):  # grew while we read it: results are stale
+            del fingerprints[key]
+            still_copying(key)
             continue
         _write_atomic(record_path, json.dumps(record, indent=1))
         detail = (
@@ -268,6 +303,12 @@ def ingest(
             note("replaced", key, f"new content at the same path; {detail}")
         else:
             note("new", key, detail)
+
+    # A clip being overwritten by a new copy keeps its previous version until the copy
+    # is finished and indexed, instead of vanishing from search in between.
+    for key in report.copying:
+        if key in on_record:
+            seen.setdefault(on_record[key], key)
 
     for record_path in sorted(records_dir.glob("*.json")):
         if record_path.stem not in seen:
@@ -283,6 +324,15 @@ def ingest(
 
 
 FINGERPRINTS_FILE = "fingerprints.json"
+
+
+def _changed(path: Path, before: list) -> bool:
+    """True if the file's size or modification time differ from before (or it is gone)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return True
+    return [st.st_size, st.st_mtime_ns] != before[:2]
 
 
 def _load_fingerprints(out_dir: Path) -> dict[str, list]:

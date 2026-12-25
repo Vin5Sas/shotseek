@@ -2,7 +2,7 @@
 
 import pytest
 
-from shotseek import config
+from shotseek import config, ingest
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +12,9 @@ def _isolated_settings(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(config, "PROBLEMS", [])
     monkeypatch.setattr(config, "WARNINGS", [])
     monkeypatch.setattr(config, "VIDEO_EXTENSIONS", config._DEFAULT_EXTS)
+    # Tests create clips and ingest them at once; the "still being copied" wait is
+    # switched on only by the tests that check it.
+    monkeypatch.setattr(ingest, "SETTLE_S", 0.0)
     registry = tmp_path_factory.mktemp("registry") / "collections.toml"
     monkeypatch.setattr(config, "COLLECTIONS_FILE", registry)
     monkeypatch.setattr(config, "LOCKS_DIR", registry.parent / "locks")
