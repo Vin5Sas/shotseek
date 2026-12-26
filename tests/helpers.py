@@ -1,11 +1,14 @@
 """Shared test helpers (imported by test modules; pytest does not collect this file)."""
 
 import csv
+import json
 import zlib
 
 import numpy as np
+from typer.testing import CliRunner
 
-from shotseek import embed, query
+from shotseek import config, embed, query
+from shotseek.cli import app
 
 
 def _write(path, rows):
@@ -100,3 +103,66 @@ def _untemplate(text: str) -> str:
         if text.startswith(prefix) and text.endswith(suffix):
             return text[len(prefix) : len(text) - len(suffix)]
     return text
+
+
+# --- a small indexed library ----------------------------------------------------------
+
+CAPTIONS = {  # clip -> (caption, time, location, size, subjects)
+    "beach": ("Waves roll onto a sandy beach.", "day", "exterior", "wide", ["water"]),
+    "forest": ("Tall trees in a dark forest.", "night", "exterior", "medium", ["tree"]),
+    "snow": ("Snow covers forest trees.", "day", "exterior", "wide", ["snow", "tree"]),
+    "city": ("A city street with cars.", "night", "exterior", "wide", ["vehicle"]),
+}
+
+
+def build_library(tmp_path, monkeypatch):
+    """Two indexed collections (raw, stock), tags and a caption set 'qwen', with the
+    fake model: what the search golden test and the app service tests run against."""
+    monkeypatch.setattr(config, "INGEST_DIR", tmp_path / "ingest")
+    monkeypatch.setattr(config, "INDEX_DIR", tmp_path / "index")
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(config, "TAGS", tmp_path / "tags.toml")
+    monkeypatch.setattr(embed, "load_embedder", FakeEmbedder)
+    write_ingest_tables(
+        tmp_path / "ingest" / "raw",
+        {"beach": [1], "forest": [1, 1], "snow": [1], "city": [2, 1]},
+    )
+    write_ingest_tables(tmp_path / "ingest" / "stock", {"harbour": [1], "desert": [2]})
+    manifest = tmp_path / "manifest.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["filename", "description", "time", "location", "subjects"])
+        w.writerow(["beach.mp4", "beach", "day", "ext", "water"])
+    monkeypatch.setattr(config, "MANIFEST", manifest)
+    runner = CliRunner()
+    for args in (["index"], ["index", "--collection", "stock"]):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+    # a caption set for --with-captions and --tag-source
+    jobs_dir = tmp_path / "jobs"
+    assert runner.invoke(app, ["captions", "export", str(jobs_dir)]).exit_code == 0
+    lines = []
+    for job in (
+        json.loads(x) for x in (jobs_dir / "jobs.jsonl").read_text().splitlines()
+    ):
+        clip = job["key"].split("/")[0]
+        caption, time_of_day, location, size, subjects = CAPTIONS[clip]
+        lines.append(
+            json.dumps(
+                {
+                    "key": job["key"],
+                    "caption": caption,
+                    "time_of_day": time_of_day,
+                    "location": location,
+                    "shot_size": size,
+                    "subjects": subjects,
+                }
+            )
+        )
+    results = tmp_path / "results.jsonl"
+    results.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    imported = runner.invoke(
+        app, ["captions", "import", str(results), "--name", "qwen"]
+    )
+    assert imported.exit_code == 0, imported.output
+    return tmp_path

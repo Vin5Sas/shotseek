@@ -11,6 +11,7 @@ including a crash or `kill -9`, so a stale lock can never block you.
 
 import os
 import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -19,6 +20,10 @@ from shotseek import config
 _held: dict[
     str, int
 ] = {}  # collection -> open file descriptor (re-entrant per process)
+
+
+WAIT_S = 1.0  # how long to keep trying before reporting the collection as busy
+_STEP_S = 0.05
 
 
 class LockedError(RuntimeError):
@@ -65,7 +70,12 @@ def collection_lock(name: str):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{name}.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    if not _try_lock(fd):
+    # Retry briefly: the app's busy check (holder() below) holds the lock for an
+    # instant, and must never make a command fail by bad timing.
+    deadline = time.monotonic() + WAIT_S
+    while not (got := _try_lock(fd)) and time.monotonic() < deadline:
+        time.sleep(_STEP_S)
+    if not got:
         try:
             holder = os.read(fd, 200).decode("utf-8", "replace").strip()
         except OSError:
@@ -88,3 +98,30 @@ def collection_lock(name: str):
             _unlock(fd)
         finally:
             os.close(fd)
+
+
+def holder(name: str) -> str | None:
+    """Who is updating the collection, if another process is; else None.
+
+    Never waits and never creates anything: no lock file means nobody ever updated
+    it. Checking takes the lock for an instant if it is free (collection_lock above
+    retries, so that can't make a command fail).
+    """
+    if name in _held:  # this process holds it: not "another" process
+        return None
+    path = config.LOCKS_DIR / f"{name}.lock"
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        if _try_lock(fd):
+            _unlock(fd)
+            return None
+        try:
+            text = os.read(fd, 200).decode("utf-8", "replace").strip()
+        except OSError:
+            text = ""
+        return text or "another shotseek process"
+    finally:
+        os.close(fd)

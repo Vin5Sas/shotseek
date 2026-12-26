@@ -1,0 +1,287 @@
+$ shotseek beach
+[exit 0]
+describe: "beach"
+  1. 1.000  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.029  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek forest --top 3
+[exit 0]
+describe: "forest"
+  1. 1.000  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.000  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.028  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek forest -snow
+[exit 0]
+describe: "forest" | exclude: "snow"
+  1. 1.022  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.022  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.042  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  4. -0.051  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.051  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.544  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek forest -"snow"
+[exit 0]
+describe: "forest" | exclude: "snow"
+  1. 1.022  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.022  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.042  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  4. -0.051  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.051  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.544  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek forest --not snow,city
+[exit 0]
+describe: "forest" | exclude: "snow", "city"
+  1. 1.001  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.001  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.013  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  4. -0.503  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.503  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.544  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek forest --not snow --not-weight 1.5
+[exit 0]
+describe: "forest" | exclude: "snow"
+  1. 1.067  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.067  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.069  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  4. -0.149  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.149  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -1.544  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek merry-go-round
+[exit 0]
+describe: "merry-go-round"
+  1. 0.002  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.002  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. -0.017  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  4. -0.084  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.084  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.117  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --no-templates
+[exit 0]
+describe: "beach"
+  1. 1.000  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.029  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek --like forest.mp4@2 --top 3
+[exit 0]
+describe: (none) | like: 0 image(s), 1 result(s)
+  1. 1.000  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.028  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  3. -0.003  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek --like forest.mp4 --top 3
+[exit 0]
+describe: (none) | like: 0 image(s), 1 result(s)
+  1. 0.028  beach.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. -0.003  city.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  3. -0.003  city.mp4   shot 2   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek --like forest.mp4@2 --keep-example --top 3
+[exit 0]
+describe: (none) | like: 0 image(s), 1 result(s)
+  1. 1.000  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 1.000  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.028  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek --image <TMP>/beach/ref.jpg --top 2
+[exit 0]
+describe: (none) | like: 1 image(s), 0 result(s)
+  1. 1.000  beach.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+2 shots from 7 keyframes in <N> ms
+
+$ shotseek city --image <TMP>/beach/ref.jpg --top 3
+[exit 0]
+describe: "city" | like: 1 image(s), 0 result(s)
+  1. 0.717  beach.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.717  city.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.717  city.mp4   shot 2   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --tag ext
+[exit 0]
+describe: "beach" | tags: ext (from captions qwen)
+  1. 1.000  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.029  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --tag night --tag-source clip
+[exit 0]
+describe: "beach" | tags: night (from CLIP clip-b32 (multicrop))
+  1. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+3 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --tag ext --tag-source qwen
+[exit 0]
+describe: "beach" | tags: ext (from captions qwen)
+  1. 1.000  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.029  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --tag moonlight
+[exit 1]
+[log] ERROR unknown tag(s) moonlight for captions qwen; known: day, night, twilight, int, ext, ecu, cu, ms, ws, ews, person, animal, vehicle, fire, water, snow, sky, building, food, tree, flower, city
+
+$ shotseek forest --with-captions
+[exit 0]
+describe: "forest"
+captions: qwen (merged with CLIP by rank, RRF)
+  1. 0.0328  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00  [CLIP #1, captions #1]
+  2. 0.0323  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00  [CLIP #2, captions #2]
+  3. 0.0310  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00  [CLIP #6, captions #3]
+  4. 0.0159  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00  [CLIP #3, captions #-]
+  5. 0.0156  city.mp4    shot 1   00:00:00:00 - 00:00:10:00  [CLIP #4, captions #-]
+  6. 0.0154  city.mp4    shot 2   00:00:00:00 - 00:00:10:00  [CLIP #5, captions #-]
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek trees --with-captions --caption-set qwen --top 4
+[exit 0]
+describe: "trees"
+captions: qwen (merged with CLIP by rank, RRF)
+  1. 0.0318  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00  [CLIP #5, captions #1]
+  2. 0.0317  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00  [CLIP #3, captions #3]
+  3. 0.0313  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00  [CLIP #6, captions #2]
+  4. 0.0164  city.mp4    shot 1   00:00:00:00 - 00:00:10:00  [CLIP #1, captions #-]
+
+4 shots from 7 keyframes in <N> ms
+
+$ shotseek --like beach.mp4 --with-captions
+[exit 1]
+describe: (none) | like: 0 image(s), 1 result(s)
+[log] ERROR --with-captions needs words to search for
+
+$ shotseek harbour --collection stock
+[exit 0]
+describe: "harbour"
+  1. 1.000  harbour.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. -0.032  desert.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+2 shots from 3 keyframes in <N> ms
+
+$ shotseek harbour --collection raw --collection stock
+[exit 0]
+describe: "harbour" | collections: raw, stock
+  1. 1.000  stock/harbour.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.036  raw/city.mp4       shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.036  raw/city.mp4       shot 2   00:00:00:00 - 00:00:10:00
+  4. -0.017  raw/beach.mp4      shot 1   00:00:00:00 - 00:00:10:00
+  5. -0.024  raw/snow.mp4       shot 1   00:00:00:00 - 00:00:10:00
+  6. -0.032  stock/desert.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  7. -0.036  raw/forest.mp4     shot 1   00:00:00:00 - 00:00:10:00
+  8. -0.036  raw/forest.mp4     shot 2   00:00:00:00 - 00:00:10:00
+
+8 shots from 10 keyframes in <N> ms
+
+$ shotseek desert --all --top 4
+[exit 0]
+describe: "desert" | collections: raw, stock
+  1. 1.000  stock/desert.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.012  raw/city.mp4      shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.012  raw/city.mp4      shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.005  raw/forest.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+4 shots from 10 keyframes in <N> ms
+
+$ shotseek beach --all --collection raw
+[exit 1]
+[log] ERROR use --all or --collection, not both
+
+$ shotseek beach --collection nowhere
+[exit 1]
+[log] ERROR no index for collection 'nowhere'; run 'shotseek index' first
+
+$ shotseek beach --model clip-l14
+[exit 1]
+[log] ERROR model 'clip-l14+multicrop' has no vectors in this index; run 'shotseek index'
+
+$ shotseek beach --compact
+[exit 0]
+describe: "beach"
+  1. 1.000  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.029  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  3. 0.029  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  4. 0.028  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.028  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.028  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms
+
+$ shotseek beach --crop center
+[exit 1]
+[log] ERROR collection 'raw' has no matching vectors; run 'shotseek index'
+
+$ shotseek 
+[exit 1]
+[log] ERROR nothing to search for: add words, --image or --like
+
+$ shotseek -- -snow
+[exit 1]
+[log] ERROR nothing to search for: add words, --image or --like
+
+$ shotseek --like nope.mp4
+[exit 1]
+describe: (none) | like: 0 image(s), 1 result(s)
+[log] ERROR --like nope.mp4: no such clip or shot indexed
+
+$ shotseek --image <TMP>/missing/none.jpg
+[exit 0]
+describe: (none) | like: 1 image(s), 0 result(s)
+  1. 0.032  forest.mp4  shot 1   00:00:00:00 - 00:00:10:00
+  2. 0.032  forest.mp4  shot 2   00:00:00:00 - 00:00:10:00
+  3. 0.021  snow.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  4. 0.012  city.mp4    shot 1   00:00:00:00 - 00:00:10:00
+  5. 0.012  city.mp4    shot 2   00:00:00:00 - 00:00:10:00
+  6. -0.004  beach.mp4   shot 1   00:00:00:00 - 00:00:10:00
+
+6 shots from 7 keyframes in <N> ms

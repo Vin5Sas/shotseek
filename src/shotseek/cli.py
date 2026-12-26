@@ -33,6 +33,7 @@ from shotseek import (
     progress,
     query,
     scan,
+    searching,
     shots,
     store,
     synth,
@@ -764,9 +765,8 @@ _COMPACT = typer.Option(
 )
 
 
-def _open_db(collection: str):
-    db_path = config.INDEX_DIR / collection / store.DB_NAME
-    return store.connect(db_path), db_path.parent
+# Shared with the desktop app (see searching.py); the names stay for the commands here.
+_open_db = searching.open_db
 
 
 @app.command(name="index")
@@ -873,121 +873,12 @@ def _update_tags(conn, variant: str, embedder_factory) -> tuple[bool, int]:
     return True, len({(r.clip_id, r.shot_index) for r in rows})
 
 
-def _ensure_caption_tags(conn, name: str) -> None:
-    """(Re)compute a caption set's tags if its captions changed since last time."""
-    s = {r["name"]: r for r in store.caption_sets(conn)}[name]
-    state = f"{s['prompt_digest']}:{s['imported_at']}:{s['keyframes']}"
-    model = captions.tags_model(name)
-    if store.tags_state(conn, model) != state:
-        rows = store.caption_shot_rows(conn, name)
-        store.write_tags(conn, model, captions.shot_tags(rows), state)
-
-
-def _tag_source(conn, variant: str, requested: str | None):
-    """Pick where --tag looks. Returns (description, tags model, known labels, note)."""
-    sets = [r["name"] for r in store.caption_sets(conn)]
-    origin = ""
-    if not requested and config.TAG_SOURCE:
-        requested = config.TAG_SOURCE
-        origin = f" (set in {config.SOURCES['search.tag_source'][1]})"
-    source = requested or (sets[0] if len(sets) == 1 else "clip")
-    if source == "clip":
-        if store.tags_state(conn, variant) is None:
-            raise store.StoreError("no tags yet; run 'shotseek index' first")
-        known = tags.load_vocabulary(config.TAGS).label_group()
-        return f"CLIP {embed.describe_variant(variant)}", variant, known, None
-    if source not in sets:
-        options = ", ".join(["clip", *sets])
-        raise store.StoreError(
-            f"unknown tag source {source!r}{origin}; choose from: {options}"
-        )
-    _ensure_caption_tags(conn, source)
-    missing = store.shots_without_captions(conn, source)
-    note = None
-    if missing:
-        note = (
-            f"note: {missing} shot{'s' if missing != 1 else ''} without '{source}' "
-            "captions can't match --tag; to caption them: shotseek captions export "
-            f"--missing-only --name {source}"
-        )
-    return f"captions {source}", captions.tags_model(source), captions.TAG_LABELS, note
-
-
-def _caption_set(conn, requested: str | None) -> str:
-    """The caption set to use: the requested one, or the collection's only one."""
-    sets = [r["name"] for r in store.caption_sets(conn)]
-    if requested:
-        if requested not in sets:
-            raise store.StoreError(
-                f"no caption set {requested!r}; have: {', '.join(sets) or 'none'}"
-            )
-        return requested
-    if len(sets) == 1:
-        return sets[0]
-    if not sets:
-        raise store.StoreError("no caption sets yet (see 'shotseek captions --help')")
-    raise store.StoreError(
-        f"several caption sets ({', '.join(sets)}): pick one with --caption-set"
-    )
-
-
-def _fuse_with_captions(conn, hits, name, text, exclude, allowed):
-    """Merge CLIP's shot ranking with a caption keyword ranking (Reciprocal Rank Fusion)."""
-    by_key = {(h["clip_id"], h["shot_index"]): h for h in hits}
-    clip_keys = list(by_key)
-    cap_keys = [
-        k
-        for k, _ in captions.rank_shots(
-            store.caption_docs(conn, name), text, exclude, allowed
-        )
-        if k in by_key  # same filters as CLIP (tags, excluded examples)
-    ]
-    clip_pos = {k: i for i, k in enumerate(clip_keys, start=1)}
-    cap_pos = {k: i for i, k in enumerate(cap_keys, start=1)}
-    return [
-        {
-            **by_key[k],
-            "score": score,
-            "clip_rank": clip_pos.get(k),
-            "caption_rank": cap_pos.get(k),
-        }
-        for k, score in captions.fuse(clip_keys, cap_keys)
-    ]
-
-
-def _search_model(conn, collection: str, model: str | None, crop: str | None) -> str:
-    """The stored variant to search.
-
-    --model (or $SHOTSEEK_MODEL) with --crop, defaulting to the default crop.
-    Without a model: the indexed variants, narrowed to --crop if given, else to the
-    default crop when any exist; exactly one left is used, several ask for --model.
-    """
-    crop = crop or config.CROP
-    if model or config.MODEL:
-        return embed.variant_name(model or config.MODEL, crop or embed.DEFAULT_CROP)
-    indexed = store.indexed_models(conn)
-    wanted = crop or embed.DEFAULT_CROP
-    preferred = [v for v in indexed if embed.split_variant(v)[1] == wanted]
-    if crop or preferred:
-        indexed = preferred
-    if len(indexed) == 1:
-        return indexed[0]
-    if not indexed:
-        raise store.StoreError(
-            f"collection '{collection}' has no matching vectors; run 'shotseek index'"
-        )
-    raise store.StoreError(
-        f"collection '{collection}' is indexed with several models "
-        f"({', '.join(indexed)}); choose with --model (and --crop)"
-    )
-
-
-def _is_liked(hit: dict, likes: list[tuple[str, int | None]]) -> bool:
-    """A result that is one of the --like examples itself (it would rank first)."""
-    return any(
-        hit["path"] == path and shot in (None, hit["shot_index"])
-        for path, shot in likes
-    )
+_ensure_caption_tags = searching.ensure_caption_tags
+_tag_source = searching.tag_source
+_caption_set = searching.caption_set
+_fuse_with_captions = searching.fuse_with_captions
+_search_model = searching.search_model
+_is_liked = searching.is_liked
 
 
 @app.command(name="search")
@@ -1083,132 +974,35 @@ def search_cmd(
         if all_collections
         else [_collection(c) for c in dict.fromkeys(collections or [None])]
     )
+    request = searching.SearchRequest(
+        collections=names,
+        text=text,
+        exclude=exclude or [],
+        images=images or [],
+        likes=likes or [],
+        tags=tag_filter or [],
+        tag_source=tag_source,
+        top=top,
+        not_weight=not_weight,
+        not_mode=not_mode,
+        keep_example=keep_example,
+        with_captions=with_captions,
+        caption_set=caption_set,
+        model=model,
+        crop=crop,
+        weights=weights,
+        templates=not no_templates,
+        compact=compact,
+    )
     try:
-        if not names:
-            raise store.StoreError("no indexed collections; run 'shotseek index' first")
-        opened = []  # (name, connection, index folder, variant)
-        for name in names:
-            if not (config.INDEX_DIR / name / store.DB_NAME).is_file():
-                raise store.StoreError(
-                    f"no index for collection '{name}'; run 'shotseek index' first"
+        with searching.prepare(request, on_note=typer.echo) as plan:
+            typer.echo(plan.summary)
+            result = searching.execute(plan)
+            if result.fused_sets:
+                typer.echo(
+                    f"captions: {', '.join(dict.fromkeys(result.fused_sets))} "
+                    "(merged with CLIP by rank, RRF)"
                 )
-            conn, index_dir = _open_db(name)
-            variant = _search_model(conn, name, model, crop)
-            store.model_info(conn, variant)  # fails early if never indexed
-            opened.append((name, conn, index_dir, variant))
-        variants = {o[3] for o in opened}
-        if len(variants) > 1:
-            listing = ", ".join(f"{o[0]}: {o[3]}" for o in opened)
-            raise store.StoreError(
-                f"collections are indexed differently ({listing}); scores are only "
-                "comparable within one model and crop: choose them with --model/--crop"
-            )
-        variant = opened[0][3]
-        model, crop = embed.split_variant(variant)
-        parsed = query.parse_query(text, exclude or [])
-        images, likes = images or [], [query.parse_like(v) for v in likes or []]
-        if not (parsed.describe or images or likes):
-            raise store.StoreError(
-                "nothing to search for: add words, --image or --like"
-            )
-        summary = parsed.summary()
-        if images or likes:
-            summary += f" | like: {len(images)} image(s), {len(likes)} result(s)"
-        allowed = {}
-        if tag_filter:
-            wanted_tags = [t.strip().lower() for t in tag_filter if t.strip()]
-            described = []
-            for name, conn, _, _ in opened:
-                source, tag_model, known, note = _tag_source(conn, variant, tag_source)
-                unknown = [t for t in wanted_tags if t not in known]
-                if unknown:
-                    raise store.StoreError(
-                        f"unknown tag(s) {', '.join(unknown)} for {source}; "
-                        f"known: {', '.join(known)}"
-                    )
-                allowed[name] = store.keyframes_with_tags(conn, tag_model, wanted_tags)
-                described.append(source)
-                if note:
-                    typer.echo(note if len(opened) == 1 else f"{name}: {note}")
-            summary += (
-                f" | tags: {', '.join(wanted_tags)} "
-                f"(from {', '.join(dict.fromkeys(described))})"
-            )
-        if len(opened) > 1:
-            summary += f" | collections: {', '.join(names)}"
-        typer.echo(summary)
-        t0 = time.perf_counter()
-        parts = []
-        for path, shot in likes:  # stored vectors: no model needed
-            stored = []
-            for _, conn, _, _ in opened:
-                stored = store.shot_vectors(conn, variant, path, shot)
-                if len(stored):
-                    break
-            if not len(stored):
-                raise store.StoreError(f"--like {path}: no such clip or shot indexed")
-            parts.append(query.combine(stored))
-        embedder = None
-        if parsed.describe or images or parsed.exclude:
-            embedder = embed.load_embedder(model, weights, crop=crop)
-            t0 = time.perf_counter()
-        templates = not no_templates
-        if parsed.describe:
-            parts.append(query.embed_texts(embedder, [parsed.describe], templates)[0])
-        if images:
-            vectors, ok = embedder.encode_images(images)
-            failed = [str(p) for i, p in enumerate(images) if i not in ok]
-            if failed:
-                raise embed.EmbedError(f"could not use image(s): {', '.join(failed)}")
-            parts += list(vectors)
-        unwanted = (
-            query.embed_texts(embedder, parsed.exclude, templates)
-            if parsed.exclude
-            else None
-        )
-        if with_captions and not parsed.describe:
-            raise store.StoreError("--with-captions needs words to search for")
-        qvec = query.combine(parts)
-        hits, keyframes_total, fused_sets = [], 0, []
-        for name, conn, index_dir, _ in opened:
-            index = store.open_index(
-                conn, index_dir, variant, "float16" if compact else "float32"
-            )
-            keyframes_total += index.size
-            fused_with = _caption_set(conn, caption_set) if with_captions else None
-            found = store.search(
-                conn,
-                index,
-                qvec,
-                # all shots when merging: a shot can rank low for CLIP, high by caption
-                top_shots=store.shot_count(conn)
-                if fused_with
-                else top + len(likes) * 50,
-                negatives=unwanted,
-                negative_weight=not_weight,
-                negative_mode=not_mode,
-                allowed=allowed.get(name),
-            )
-            if not keep_example:
-                found = [h for h in found if not _is_liked(h, likes)]
-            if fused_with:
-                fused_sets.append(fused_with)
-                found = _fuse_with_captions(
-                    conn,
-                    found,
-                    fused_with,
-                    parsed.describe,
-                    parsed.exclude,
-                    allowed.get(name),
-                )
-            hits += [{**h, "collection": name} for h in found[:top]]
-        if fused_sets:
-            typer.echo(
-                f"captions: {', '.join(dict.fromkeys(fused_sets))} "
-                "(merged with CLIP by rank, RRF)"
-            )
-        hits = sorted(hits, key=lambda h: -h["score"])[:top]
-        elapsed_ms = (time.perf_counter() - t0) * 1000
     except (
         store.StoreError,
         embed.EmbedError,
@@ -1217,10 +1011,11 @@ def search_cmd(
     ) as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
+    hits = result.hits
     if not hits:
         typer.echo("no results (empty collection, or no shot has all the tags)")
         return
-    several = len(opened) > 1
+    several = result.several
     label = {
         id(h): (f"{h['collection']}/" if several else "") + h["path"] for h in hits
     }
@@ -1240,7 +1035,8 @@ def search_cmd(
             )
         typer.echo(line)
     typer.echo(
-        f"\n{len(hits)} shots from {keyframes_total} keyframes in {elapsed_ms:.0f} ms"
+        f"\n{len(hits)} shots from {result.keyframes_total} keyframes "
+        f"in {result.elapsed_ms:.0f} ms"
     )
 
 
