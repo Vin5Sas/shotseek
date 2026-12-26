@@ -2359,5 +2359,31 @@ def uninstall_cmd(
     )
 
 
+@app.command(name="ui")
+def ui_cmd(
+    quit_after: Annotated[
+        int | None,
+        typer.Option("--quit-after", hidden=True, help="Tests: close after N ms."),
+    ] = None,
+    self_test: Annotated[
+        bool,
+        typer.Option("--self-test", hidden=True, help="Tests: report what was loaded."),
+    ] = False,
+) -> None:
+    """Open the desktop app (needs the 'ui' extra: uv sync --extra ui).
+
+    Stop it by closing the window, Cmd+Q / Ctrl+Q, or Ctrl+C here. If it ever stops
+    responding: force-quit it (Activity Monitor, or pkill -f "shotseek ui").
+    """
+    from shotseek.ui import app as ui_app
+
+    try:
+        code = ui_app.main(quit_after_ms=quit_after, self_test=self_test)
+    except ui_app.QtMissing as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    raise typer.Exit(code=code)
+
+
 if __name__ == "__main__":
     app()

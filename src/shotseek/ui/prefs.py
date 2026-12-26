@@ -1,0 +1,106 @@
+"""The app's own preferences: theme, window layout, recent-search count.
+
+Kept in data/cache/ui.json (readable only by you), not in the system's settings
+store, so `shotseek uninstall` removes them with the rest of the data folder and
+nothing is left in ~/Library or the Windows registry. Read as data only: a damaged
+or unexpected value falls back to its default.
+"""
+
+import base64
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from shotseek import config, history
+
+THEMES = ("dark", "light", "system")
+FILE_NAME = "ui.json"
+MAX_FILE_BYTES = 64 * 1024
+MAX_HISTORY = 20
+
+
+def path() -> Path:
+    return config.CACHE_DIR / FILE_NAME
+
+
+@dataclass
+class Prefs:
+    theme: str = "dark"
+    geometry: bytes = b""  # window size and position (Qt's saveGeometry)
+    window_state: bytes = b""  # toolbars and docks (Qt's saveState)
+    splitters: dict[str, list[int]] = field(default_factory=dict)  # pane sizes
+    tab: int = 0
+    history_limit: int = history.LIMIT
+
+    @classmethod
+    def load(cls) -> "Prefs":
+        prefs = cls()
+        try:
+            file = path()
+            if file.stat().st_size > MAX_FILE_BYTES:
+                return prefs
+            data = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return prefs
+        if not isinstance(data, dict):
+            return prefs
+        if data.get("theme") in THEMES:
+            prefs.theme = data["theme"]
+        prefs.geometry = _bytes(data.get("geometry"))
+        prefs.window_state = _bytes(data.get("window_state"))
+        splitters = data.get("splitters")
+        if isinstance(splitters, dict):
+            prefs.splitters = {
+                k: v
+                for k, v in splitters.items()
+                if isinstance(k, str)
+                and len(k) <= 64
+                and isinstance(v, list)
+                and 0 < len(v) <= 8
+                and all(isinstance(n, int) and 0 <= n <= 100_000 for n in v)
+            }
+        tab = data.get("tab")
+        if isinstance(tab, int) and 0 <= tab < 20:
+            prefs.tab = tab
+        limit = data.get("history_limit")
+        if (
+            isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and 0 <= limit <= MAX_HISTORY
+        ):
+            prefs.history_limit = limit
+        return prefs
+
+    def save(self) -> None:
+        data = {
+            "theme": self.theme,
+            "geometry": base64.b64encode(self.geometry).decode("ascii"),
+            "window_state": base64.b64encode(self.window_state).decode("ascii"),
+            "splitters": self.splitters,
+            "tab": self.tab,
+            "history_limit": self.history_limit,
+        }
+        file = path()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp: created readable by you only; the rename swaps files in one step
+        fd, tmp = tempfile.mkstemp(
+            dir=file.parent, prefix=f".{file.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1)
+            os.replace(tmp, file)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+
+def _bytes(value) -> bytes:
+    if not isinstance(value, str) or len(value) > 16 * 1024:
+        return b""
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        return b""

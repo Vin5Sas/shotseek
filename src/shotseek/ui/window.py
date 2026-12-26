@@ -1,0 +1,166 @@
+"""The main window: six tabs, a theme switch, a status bar.
+
+The tabs fill in over the next steps (Search in step 5, Library in 6, Browse and
+Captions in 7, Settings and Bench in 8); for now they say so.
+"""
+
+from PySide6.QtCore import QByteArray, Qt, Signal, qVersion
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QGroupBox,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QRadioButton,
+    QTabWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from shotseek import __version__, config
+from shotseek.ui import errors
+from shotseek.ui import prefs as prefs_mod
+
+TABS = (
+    (
+        "Search",
+        "Find shots by description, example images or similar shots. Arrives in step 5.",
+    ),
+    (
+        "Browse",
+        "Every shot of a collection with its tags and captions. Arrives in step 7.",
+    ),
+    ("Library", "Collections, folders, sync and clean-up. Arrives in step 6."),
+    ("Captions", "Export keyframes and import captions. Arrives in step 7."),
+    ("Bench", "Your own test queries and A/B comparisons. Arrives with M7."),
+    ("Settings", None),  # built below
+)
+THEME_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
+
+
+def _placeholder(text: str) -> QWidget:
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setWordWrap(True)
+    label.setEnabled(False)  # drawn in the muted text colour
+    layout.addWidget(label)
+    return page
+
+
+class MainWindow(QMainWindow):
+    theme_chosen = Signal(str)  # "dark", "light" or "system"
+
+    def __init__(self, service, prefs: prefs_mod.Prefs, workers, parent=None):
+        super().__init__(parent)
+        self.service, self.prefs, self.workers = service, prefs, workers
+        self.setWindowTitle("shotseek")
+        self.setMinimumSize(900, 560)
+        self.resize(1280, 800)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        for name, text in TABS:
+            page = self._settings_page() if text is None else _placeholder(text)
+            page.setObjectName(f"tab_{name.lower()}")
+            self.tabs.addTab(page, name)
+        self.setCentralWidget(self.tabs)
+
+        self.theme_button = QToolButton()
+        self.theme_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.theme_button.setToolTip("Theme")
+        menu = QMenu(self.theme_button)
+        group = QActionGroup(self)
+        self.theme_actions: dict[str, QAction] = {}
+        for key, label in THEME_LABELS.items():
+            action = QAction(label, self, checkable=True)
+            action.triggered.connect(lambda _=False, k=key: self.theme_chosen.emit(k))
+            group.addAction(action)
+            menu.addAction(action)
+            self.theme_actions[key] = action
+        self.theme_button.setMenu(menu)
+        self.tabs.setCornerWidget(self.theme_button, Qt.Corner.TopRightCorner)
+        self.show_theme(prefs.theme)
+
+        self.statusBar().showMessage(f"shotseek {__version__} · Qt {qVersion()}")
+
+        QShortcut(QKeySequence.StandardKey.Quit, self, activated=self.close)
+        QShortcut(QKeySequence.StandardKey.Close, self, activated=self.close)
+        for i in range(self.tabs.count()):  # Ctrl+1..6 (Cmd on macOS)
+            QShortcut(
+                QKeySequence(f"Ctrl+{i + 1}"),
+                self,
+                activated=lambda i=i: self.tabs.setCurrentIndex(i),
+            )
+
+    # --- settings tab (appearance only, for now) ---------------------------------
+
+    def _settings_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        box = QGroupBox("Appearance")
+        inner = QVBoxLayout(box)
+        self.theme_radios = QButtonGroup(box)
+        for key, label in THEME_LABELS.items():
+            radio = QRadioButton(label)
+            radio.setProperty("theme", key)
+            self.theme_radios.addButton(radio)
+            inner.addWidget(radio)
+        self.theme_radios.buttonClicked.connect(
+            lambda b: self.theme_chosen.emit(b.property("theme"))
+        )
+        hint = QLabel("System follows your computer's light or dark setting.")
+        hint.setEnabled(False)
+        inner.addWidget(hint)
+        layout.addWidget(box)
+        where = QGroupBox("Where shotseek keeps its files")
+        info = QVBoxLayout(where)
+        for label, path in (
+            ("Data folder", config.DATA_DIR),
+            ("Log", errors.logs_dir() / errors.LOG_NAME),
+            ("App preferences", prefs_mod.path()),
+        ):
+            line = QLabel(f"{label}: {path}")
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            info.addWidget(line)
+        layout.addWidget(where)
+        layout.addStretch(1)
+        return page
+
+    def show_theme(self, mode: str) -> None:
+        """Tick the current theme in the menu and on the Settings tab."""
+        self.theme_actions[mode].setChecked(True)
+        self.theme_button.setText(THEME_LABELS[mode])
+        for b in self.theme_radios.buttons():
+            b.setChecked(b.property("theme") == mode)
+
+    # --- layout memory -------------------------------------------------------------
+
+    def restore_layout(self) -> None:
+        if self.prefs.geometry:
+            self.restoreGeometry(QByteArray(self.prefs.geometry))
+        if self.prefs.window_state:
+            self.restoreState(QByteArray(self.prefs.window_state))
+        if 0 <= self.prefs.tab < self.tabs.count():
+            self.tabs.setCurrentIndex(self.prefs.tab)
+
+    def remember_layout(self) -> None:
+        self.prefs.geometry = bytes(self.saveGeometry().data())
+        self.prefs.window_state = bytes(self.saveState().data())
+        self.prefs.tab = self.tabs.currentIndex()
+
+    def bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        self.remember_layout()
+        super().closeEvent(event)
