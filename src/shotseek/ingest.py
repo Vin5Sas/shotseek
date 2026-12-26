@@ -320,10 +320,20 @@ def ingest(
 
     write_tables(out_dir, present=set(seen))
     _write_atomic(out_dir / FINGERPRINTS_FILE, json.dumps(fingerprints))
+    # identical copies found this run, for the app's "also at ..." (clip ID -> paths)
+    duplicates = {
+        cid: [key for _, key in members[1:]]
+        for cid, members, _, _, _ in plan
+        if len(members) > 1 and cid in seen
+    }
+    _write_atomic(
+        out_dir / DUPLICATES_FILE, json.dumps(duplicates, indent=1, sort_keys=True)
+    )
     return report
 
 
 FINGERPRINTS_FILE = "fingerprints.json"
+DUPLICATES_FILE = "duplicates.json"
 
 
 def _changed(path: Path, before: list) -> bool:

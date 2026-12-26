@@ -16,6 +16,8 @@ from pathlib import Path
 from shotseek import config, history
 
 THEMES = ("dark", "light", "system")
+THUMB_BUDGETS_MB = (32, 2048)  # allowed range for the thumbnail memory limit
+TOP_RANGE = (5, 500)
 FILE_NAME = "ui.json"
 MAX_FILE_BYTES = 64 * 1024
 MAX_HISTORY = 20
@@ -33,6 +35,9 @@ class Prefs:
     splitters: dict[str, list[int]] = field(default_factory=dict)  # pane sizes
     tab: int = 0
     history_limit: int = history.LIMIT
+    collections: list[str] = field(default_factory=list)  # ticked in the Search sidebar
+    top: int = 30  # results per search in the app
+    thumb_budget_mb: int = 128  # memory for decoded thumbnails
 
     @classmethod
     def load(cls) -> "Prefs":
@@ -64,6 +69,15 @@ class Prefs:
         tab = data.get("tab")
         if isinstance(tab, int) and 0 <= tab < 20:
             prefs.tab = tab
+        names = data.get("collections")
+        if isinstance(names, list) and len(names) <= 100:
+            prefs.collections = [
+                n for n in names if isinstance(n, str) and 0 < len(n) <= 64
+            ]
+        prefs.top = _int(data.get("top"), *TOP_RANGE, prefs.top)
+        prefs.thumb_budget_mb = _int(
+            data.get("thumb_budget_mb"), *THUMB_BUDGETS_MB, prefs.thumb_budget_mb
+        )
         limit = data.get("history_limit")
         if (
             isinstance(limit, int)
@@ -81,6 +95,9 @@ class Prefs:
             "splitters": self.splitters,
             "tab": self.tab,
             "history_limit": self.history_limit,
+            "collections": self.collections,
+            "top": self.top,
+            "thumb_budget_mb": self.thumb_budget_mb,
         }
         file = path()
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -95,6 +112,12 @@ class Prefs:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+
+def _int(value, low: int, high: int, default: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value
+    return default
 
 
 def _bytes(value) -> bytes:

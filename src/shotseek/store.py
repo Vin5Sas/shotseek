@@ -1006,6 +1006,56 @@ def caption_docs(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+# --- one shot in detail (read-only; used by the desktop app) ---------------------------------
+
+
+def clip_row(conn: sqlite3.Connection, clip_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM clips WHERE clip_id = ?", (clip_id,)).fetchone()
+
+
+def clip_shots(conn: sqlite3.Connection, clip_id: str) -> list[sqlite3.Row]:
+    """Every shot of a clip, in order (for the timeline strip)."""
+    return conn.execute(
+        "SELECT shot_index, start_s, end_s, start_tc, end_tc FROM shots "
+        "WHERE clip_id = ? ORDER BY shot_index",
+        (clip_id,),
+    ).fetchall()
+
+
+def shot_keyframes(
+    conn: sqlite3.Connection, clip_id: str, shot_index: int
+) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT id, k, frame, time_s, keyframe, thumb FROM keyframes "
+        "WHERE clip_id = ? AND shot_index = ? ORDER BY k, frame",
+        (clip_id, shot_index),
+    ).fetchall()
+
+
+def shot_tags(
+    conn: sqlite3.Connection, model: str, clip_id: str, shot_index: int
+) -> list[sqlite3.Row]:
+    """The tags assigned to one shot by a tag source (CLIP variant or caption set)."""
+    return conn.execute(
+        "SELECT grp, label, prob FROM tags WHERE model = ? AND clip_id = ? "
+        "AND shot_index = ? AND assigned = 1 ORDER BY grp, prob DESC",
+        (model, clip_id, shot_index),
+    ).fetchall()
+
+
+def shot_caption(
+    conn: sqlite3.Connection, name: str, clip_id: str, shot_index: int
+) -> str | None:
+    """The caption of a shot's first captioned keyframe in a set, if any."""
+    row = conn.execute(
+        "SELECT cap.caption FROM captions cap JOIN keyframes k ON k.id = cap.keyframe_id "
+        "WHERE cap.name = ? AND k.clip_id = ? AND k.shot_index = ? ORDER BY k.k, k.frame "
+        "LIMIT 1",
+        (name, clip_id, shot_index),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def shot_count(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]
 

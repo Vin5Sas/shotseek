@@ -70,7 +70,7 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
     reporter.install()
     service = Service()
     workers = Workers()
-    window = MainWindow(service, prefs, workers)
+    window = MainWindow(service, prefs, workers, reporter)
     reporter.window = window
 
     def choose_theme(mode: str) -> None:
@@ -117,7 +117,8 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
             return
         cleaned = True
         heartbeat.stop()
-        finished = workers.shutdown()
+        tabs_done = window.shutdown()  # both always run, even if one times out
+        finished = workers.shutdown() and tabs_done
         if not finished:
             log.warning("some background work was still running at exit")
         window.remember_layout()

@@ -142,6 +142,8 @@ def window(qapp):
 def test_the_window_has_six_tabs_and_a_theme_switch(window):
     names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
     assert names == ["Search", "Browse", "Library", "Captions", "Bench", "Settings"]
+    # the theme switch sits in the same header bar as the tabs
+    assert window.theme_button.parent() is window.tabs.header
     chosen = []
     window.theme_chosen.connect(chosen.append)
     window.theme_actions["light"].trigger()
