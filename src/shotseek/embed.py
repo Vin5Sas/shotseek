@@ -84,6 +84,25 @@ def _from_hf_cache(spec: ModelSpec) -> Path | None:
     return None
 
 
+MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024  # the format's own limit for its header
+
+
+def looks_like_safetensors(path: Path) -> bool:
+    """True if the file starts the way every .safetensors file does: an 8-byte
+    little-endian header length (sane, and within the file), then a JSON object.
+    Reads 9 bytes, never the weights; a renamed pickle or anything else fails."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            head = f.read(9)
+    except OSError:
+        return False
+    if len(head) < 9:
+        return False
+    length = int.from_bytes(head[:8], "little")
+    return 2 <= length <= min(MAX_SAFETENSORS_HEADER, size - 8) and head[8:9] == b"{"
+
+
 def _name_of(spec: ModelSpec) -> str | None:
     return next((n for n, s in MODELS.items() if s == spec), None)
 

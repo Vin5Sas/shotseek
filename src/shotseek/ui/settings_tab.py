@@ -10,6 +10,7 @@ time shotseek starts. Jobs started from the app (Sync, Clean, captions) are fres
 processes, so they use it straight away. Model file paths also apply at once.
 """
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -33,18 +34,39 @@ from PySide6.QtWidgets import (
 )
 
 from shotseek import config, embed, settings_file
-from shotseek.ui import errors
+from shotseek.ui import errors, player
 from shotseek.ui import prefs as prefs_mod
 from shotseek.ui.detail import reveal, reveal_label
 
 THEME_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
 AUTO = "(auto)"
 
-# settings shown with a fixed list of choices ("" = not set: decided automatically)
+# settings shown with a fixed list of choices ("" = not set: decided automatically).
+# "pad" stays available on the command line (for M7's comparisons) but isn't offered
+# here: it scored below center and multicrop on the test set.
+UI_CROPS = tuple(c for c in embed.CROPS if c != "pad")
 CHOICES = {
     "search.model": ("", *embed.MODELS),
-    "search.crop": ("", *embed.CROPS),
+    "search.crop": ("", *UI_CROPS),
     "compute.device": ("", *config.VALID_DEVICES),
+}
+LABELS = {  # what each setting is called on screen (the file keeps its own names)
+    "paths.data": "Data folder",
+    "paths.raw": "Clips folder ('raw')",
+    "paths.manifest": "Manifest file",
+    "paths.schema": "Manifest schema",
+    "paths.tags": "Tag vocabulary",
+    "search.collection": "Default collection",
+    "search.model": "Default model",
+    "search.crop": "Default crop",
+    "search.tag_source": "Tag source",
+    "compute.device": "Compute device",
+    "media.video_extensions": "Video extensions",
+}
+PLAYER_LABELS = {
+    player.AUTO: "Automatic",
+    player.SYSTEM: "Default player",
+    **{p.key: p.label for p in player.PLAYERS},
 }
 FOLDERS = {"paths.data", "paths.raw"}
 WHAT_IT_DOES = {
@@ -138,8 +160,10 @@ class SettingEditor:
             for w in (self.widget, self.reset, self.choose):
                 if w is not None:
                     w.setEnabled(False)
+        section, name = setting.key.split(".", 1)
+        tip += f"\n\nIn {config.CONFIG_FILE.name}: {name} under [{section}]"
         self.widget.setToolTip(tip)
-        self.label = QLabel(setting.key)
+        self.label = QLabel(LABELS.get(setting.key, setting.key))
         self.label.setToolTip(tip)
 
     @staticmethod
@@ -176,6 +200,7 @@ class SettingEditor:
 
 class SettingsTab(QWidget):
     theme_chosen = Signal(str)
+    player_chosen = Signal(str)
     models_changed = Signal()
 
     def __init__(self, service, parent=None):
@@ -233,6 +258,35 @@ class SettingsTab(QWidget):
             lambda b: self.theme_chosen.emit(b.property("theme"))
         )
         inner.addLayout(row)
+        line = QHBoxLayout()
+        line.addWidget(QLabel("Video player"))
+        self.player_choice = QComboBox()
+        for key, label in PLAYER_LABELS.items():
+            self.player_choice.addItem(label, key)
+        self.player_choice.setToolTip(
+            "What Open in player (and double-click) uses. VLC, mpv and IINA can start "
+            "at the shot; your computer's default player always starts at the "
+            "beginning. Automatic: the first of IINA, VLC or mpv that's installed, "
+            "else the default player."
+        )
+        self.player_choice.currentIndexChanged.connect(
+            lambda _i: self._player_changed()
+        )
+        self.player_note = _muted()
+        line.addWidget(self.player_choice)
+        line.addWidget(self.player_note, 1)
+        inner.addLayout(line)
+
+    def show_player(self, choice: str) -> None:
+        self.player_choice.blockSignals(True)
+        self.player_choice.setCurrentIndex(max(self.player_choice.findData(choice), 0))
+        self.player_choice.blockSignals(False)
+        self.player_note.setText("Opens with " + player.describe(choice))
+
+    def _player_changed(self) -> None:
+        choice = self.player_choice.currentData()
+        self.player_note.setText("Opens with " + player.describe(choice))
+        self.player_chosen.emit(choice)
 
     def show_theme(self, mode: str) -> None:
         for b in self.theme_radios.buttons():
@@ -274,6 +328,12 @@ class SettingsTab(QWidget):
             "file is backed up first"
         )
         self.save_button.clicked.connect(lambda: self.save())
+        self.revert_button = QPushButton("Revert all to defaults")
+        self.revert_button.setToolTip(
+            "Put every setting above back to its built-in default and save (asks "
+            "first). Model files and settings from your environment aren't touched."
+        )
+        self.revert_button.clicked.connect(lambda: self.revert_all())
         self.undo_button = QPushButton("Discard changes")
         self.undo_button.setToolTip("Put back what the file says now")
         self.undo_button.clicked.connect(lambda: self.discard())
@@ -281,6 +341,7 @@ class SettingsTab(QWidget):
         buttons.addWidget(self.save_button)
         buttons.addWidget(self.undo_button)
         buttons.addStretch(1)
+        buttons.addWidget(self.revert_button)
         inner.addLayout(buttons)
         self.saved_note = _muted()
         inner.addWidget(self.saved_note)
@@ -296,6 +357,27 @@ class SettingsTab(QWidget):
     def discard(self) -> None:
         for editor in self.editors.values():
             editor.set_value(editor.saved)
+
+    def revert_all(self, ask: bool = True) -> int:
+        """Every editable setting back to its default, saved; returns how many."""
+        targets = [e for e in self.editors.values() if not e.from_env and e.saved]
+        if not targets:
+            self.saved_note.setText("Every setting is already at its default.")
+            return 0
+        if ask:
+            names = ", ".join(LABELS.get(e.setting.key, e.setting.key) for e in targets)
+            answer = QMessageBox.question(
+                self,
+                "Revert all settings?",
+                f"These go back to their defaults: {names}.\n\nThe current file is "
+                "backed up first, so nothing is lost.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return 0
+        for editor in self.editors.values():
+            if not editor.from_env:
+                editor.set_value("")
+        return self.save(ask=False)
 
     def save(self, ask: bool = True) -> int:
         """Write every changed setting; returns how many were written."""
@@ -397,8 +479,15 @@ class SettingsTab(QWidget):
 
     def use_weights(self, name: str) -> None:
         start = str(config.MODEL_WEIGHTS.get(name) or Path.home())
+        # no file-type filter, and links kept as links: the macOS picker judges a
+        # filter by a link's target, and the Hugging Face cache's files are links to
+        # names without an extension, so they'd be greyed out. Checked after picking.
         chosen, _ = QFileDialog.getOpenFileName(
-            self, f"{name} weights", start, "Safetensors (*.safetensors)"
+            self,
+            f"{name} weights (.safetensors)",
+            start,
+            "",
+            options=QFileDialog.Option.DontResolveSymlinks,
         )
         if chosen:
             self.set_weights(name, Path(chosen))
@@ -406,20 +495,30 @@ class SettingsTab(QWidget):
     def set_weights(self, name: str, path: Path | None) -> bool:
         """Save (or clear, with None) a model's file; applies straight away."""
         key = config.MODEL_SETTINGS[name].key
-        if path is not None and (path.suffix != ".safetensors" or not path.is_file()):
-            QMessageBox.warning(
-                self,
-                "Not a weights file",
-                f"Choose an existing .safetensors file.\n{path}",
-            )
-            return False
+        if path is not None:
+            path = Path(os.path.abspath(path))  # absolute, links kept as they are
+            if path.suffix != ".safetensors" or not path.is_file():
+                QMessageBox.warning(
+                    self,
+                    "Not a weights file",
+                    f"Choose an existing .safetensors file.\n{path}",
+                )
+                return False
+            if not embed.looks_like_safetensors(path):
+                QMessageBox.warning(
+                    self,
+                    "Not a weights file",
+                    "This file is named .safetensors but isn't in that format "
+                    f"(its first bytes don't match).\n{path}",
+                )
+                return False
         try:
             settings_file.change(key, str(path) if path else None)
         except (settings_file.SettingsFileError, OSError) as exc:
             QMessageBox.warning(self, "Not saved", str(exc))
             return False
         # model paths are read when a model loads, so this one applies at once
-        config.MODEL_WEIGHTS[name] = path.resolve() if path else None
+        config.MODEL_WEIGHTS[name] = path
         config.SOURCES[key] = (
             config.MODEL_WEIGHTS[name],
             config.CONFIG_FILE.name if path else "default",

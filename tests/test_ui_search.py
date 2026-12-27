@@ -641,3 +641,37 @@ def test_one_result_per_clip_in_the_grid(tab):
     assert tab.prefs.one_per_clip
     tab.one_check.setChecked(False)
     assert len(tab.model.hits()) == len(clips)  # nothing was lost
+
+
+def test_the_film_strip_shows_every_matching_shot_and_acts_like_the_grid(
+    tab, monkeypatch
+):
+    from shotseek.ui import search_tab as st
+
+    tab.one_check.setChecked(True)
+    search(tab, "forest")
+    forest = next(h for h in tab.model.hits() if h.clip_path == "forest.mp4")
+    shots = tab._clip_shots[(forest.collection, forest.clip_id)]
+    assert len(shots) == 2 and shots[0].score >= shots[1].score
+    tab._show_hit(forest)
+    assert tab.detail.more_button.isVisibleTo(tab.detail)
+    assert "All 2 matching shots" in tab.detail.more_button.text()
+    opened = []
+    monkeypatch.setattr(st, "open_hit", lambda h, choice: opened.append((h, choice)))
+    tab.detail.more_button.click()
+    strip = tab._strip
+    assert strip is not None and [h.shot_index for h in strip.hits()] == [
+        h.shot_index for h in shots
+    ]
+    strip.view.doubleClicked.emit(strip.model.index(1, 0))
+    assert opened == [(shots[1], tab.prefs.player)]
+    strip.view.clicked.emit(strip.model.index(1, 0))  # shows it in the details pane
+    assert tab.detail.hit.shot_index == shots[1].shot_index
+    menu = tab._hit_menu(shots[1], [shots[1]])
+    assert "Show all 2 matching shots of this clip…" in [
+        a.text() for a in menu.actions()
+    ]
+    strip.close()
+    tab.one_check.setChecked(False)
+    tab._show_hit(forest)
+    assert not tab.detail.more_button.isVisibleTo(tab.detail)

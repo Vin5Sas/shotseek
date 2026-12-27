@@ -659,3 +659,30 @@ def test_choosing_a_results_file_selects_the_collection_it_came_from(
     tab.use_results(folder / "results.jsonl")
     assert tab.source_note.text() == ""
     tab.deleteLater()
+
+
+# --- step 8 follow-ups -----------------------------------------------------------------------
+
+
+def test_pad_is_not_offered_in_the_app():
+    from shotseek.ui.library_tab import model_choices
+    from shotseek.ui.settings_tab import CHOICES
+
+    assert not any(v.endswith("+pad") for _, v in model_choices())
+    assert "pad" not in CHOICES["search.crop"]
+
+
+def test_clear_all_inputs_empties_the_captions_fields(qapp, tmp_path, monkeypatch):
+    build_library(tmp_path, monkeypatch)
+    tab = CaptionsTab(Service())
+    tab.export_folder.setText("/a")
+    tab.results_file.setText("/b.jsonl")
+    tab.set_name.setText("q")
+    tab.note.setText("n")
+    tab.missing_only.setChecked(True)
+    tab.collection.setCurrentText("stock")
+    tab.clear_button.click()
+    fields = (tab.export_folder, tab.results_file, tab.set_name, tab.note)
+    assert all(f.text() == "" for f in fields) and not tab.missing_only.isChecked()
+    assert tab.collection.currentText() == "stock"  # the collection stays
+    tab.deleteLater()

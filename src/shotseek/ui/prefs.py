@@ -27,6 +27,9 @@ def path() -> Path:
     return config.CACHE_DIR / FILE_NAME
 
 
+PLAYER_CHOICES = ("auto", "system", "iina", "vlc", "mpv")
+
+
 @dataclass
 class Prefs:
     theme: str = "dark"
@@ -40,6 +43,7 @@ class Prefs:
     thumb_budget_mb: int = 128  # memory for decoded thumbnails
     group_by_collection: bool = False  # Search: one section per collection
     one_per_clip: bool = False  # Search: show each clip's best shot only
+    player: str = "auto"  # "auto", "system" or a player key (ui/player.py)
 
     @classmethod
     def load(cls) -> "Prefs":
@@ -84,6 +88,8 @@ class Prefs:
             prefs.group_by_collection = data["group_by_collection"]
         if isinstance(data.get("one_per_clip"), bool):
             prefs.one_per_clip = data["one_per_clip"]
+        if data.get("player") in PLAYER_CHOICES:
+            prefs.player = data["player"]
         limit = data.get("history_limit")
         if (
             isinstance(limit, int)
@@ -106,6 +112,7 @@ class Prefs:
             "thumb_budget_mb": self.thumb_budget_mb,
             "group_by_collection": self.group_by_collection,
             "one_per_clip": self.one_per_clip,
+            "player": self.player,
         }
         file = path()
         file.parent.mkdir(parents=True, exist_ok=True)

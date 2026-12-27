@@ -139,6 +139,15 @@ _FILE, PROBLEMS, WARNINGS = read_file(CONFIG_FILE)
 SOURCES: dict[str, tuple[object, str]] = {}
 
 
+def _absolute(path: Path, key: str) -> Path:
+    """An absolute path. Model files keep the name they were given: the Hugging
+    Face cache stores them as links (snapshots/.../x.safetensors -> blobs/<hash>),
+    and resolving the link would lose the .safetensors name that is checked."""
+    if key.startswith("models."):
+        return Path(os.path.abspath(path))
+    return path.resolve()
+
+
 def _get(key: str, default):
     """Environment variable, else settings file, else default; records the source."""
     setting = _BY_KEY[key]
@@ -146,7 +155,7 @@ def _get(key: str, default):
     if raw:
         source = f"${setting.env}"
         if setting.kind == "path":
-            value = Path(raw).expanduser().resolve()
+            value = _absolute(Path(raw).expanduser(), key)
         elif setting.kind == "list":
             value = _extensions(raw.split(","))
         else:
@@ -155,7 +164,7 @@ def _get(key: str, default):
         found = _FILE[key]
         source = CONFIG_FILE.name
         if setting.kind == "path":  # relative paths: relative to the settings file
-            value = (CONFIG_FILE.parent / Path(found).expanduser()).resolve()
+            value = _absolute(CONFIG_FILE.parent / Path(found).expanduser(), key)
         elif setting.kind == "list":
             value = _extensions(found)
         else:

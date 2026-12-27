@@ -136,6 +136,10 @@ class MainWindow(QMainWindow):
         self.captions = CaptionsTab(service)
         self.settings = SettingsTab(service)
         self.settings.theme_chosen.connect(self.theme_chosen.emit)
+        self.settings.show_player(prefs.player)
+        self.settings.player_chosen.connect(
+            lambda choice: setattr(prefs, "player", choice)
+        )
         self.settings.models_changed.connect(self.library.reload)
         self.library.changed.connect(self._library_changed)
         self.captions.changed.connect(self._library_changed)

@@ -68,13 +68,19 @@ def sync_args(
 
 
 def model_choices() -> list[tuple[str, str]]:
-    """(label, variant) for every model and crop, the default first."""
+    """(label, variant) for every model with center and multicrop, the default first.
+
+    pad isn't offered: it scored below both on the test set. It stays available on
+    the command line, for comparisons (M7).
+    """
     default = embed.variant_name(
         config.MODEL or embed.DEFAULT_MODEL, config.CROP or embed.DEFAULT_CROP
     )
     out = []
     for model in embed.MODELS:
         for crop in embed.CROPS:
+            if crop == "pad":  # scored lowest; still there on the command line
+                continue
             variant = embed.variant_name(model, crop)
             label = f"{model} · {crop}" + ("  (default)" if variant == default else "")
             out.append((label, variant))

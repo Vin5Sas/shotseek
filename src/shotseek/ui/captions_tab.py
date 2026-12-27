@@ -196,10 +196,17 @@ class CaptionsTab(QWidget):
             ],
         )
 
+        self.clear_button = QPushButton("Clear all inputs")
+        self.clear_button.setToolTip(
+            "Empty every field of Export and Import (the collection stays). Changes "
+            "no files."
+        )
+        self.clear_button.clicked.connect(lambda: self.clear_inputs())
         top = QHBoxLayout()
         top.addWidget(_muted("Collection"))
         top.addWidget(self.collection)
         top.addStretch(1)
+        top.addWidget(self.clear_button)
         cards = QGridLayout()
         cards.setSpacing(14)
         cards.addWidget(export_box, 0, 0)
@@ -316,6 +323,12 @@ class CaptionsTab(QWidget):
             self.missing_set.currentText() or None,
         )
         self.runner.run(f"Export keyframes of '{name}'", args)
+
+    def clear_inputs(self) -> None:
+        for field in (self.export_folder, self.results_file, self.set_name, self.note):
+            field.clear()
+        self.missing_only.setChecked(False)
+        self.source_note.setText("")
 
     def import_results(self, check_only: bool) -> None:
         name = self.collection.currentText()

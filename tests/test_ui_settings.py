@@ -16,6 +16,9 @@ from shotseek.ui import qt_safety
 from shotseek.ui.service import Service
 from shotseek.ui.settings_tab import SettingsTab
 
+# the smallest valid .safetensors file: header length, a JSON header, no tensors
+SAFETENSORS = (2).to_bytes(8, "little") + b"{}"
+
 
 @pytest.fixture(scope="session")
 def qapp():
@@ -91,11 +94,11 @@ def test_changing_the_data_folder_asks_first(tab, monkeypatch, tmp_path):
 def test_a_model_file_applies_at_once_and_can_be_cleared(tab, tmp_path):
     weights = tmp_path / "shared" / "b32.safetensors"
     weights.parent.mkdir()
-    weights.write_bytes(b"x")
+    weights.write_bytes(SAFETENSORS)
     status, _use, clear, copy = tab.model_rows["clip-b32"]
     assert status.text().startswith("not found") and copy.isEnabled()
     assert tab.set_weights("clip-b32", weights)
-    assert embed.weights_status("clip-b32").path == weights.resolve()
+    assert embed.weights_status("clip-b32").path == weights
     assert status.text().startswith("found") and clear.isEnabled()
     assert not copy.isEnabled()
     assert config.read_file(config.CONFIG_FILE)[0]["models.clip-b32"] == str(weights)
@@ -129,3 +132,72 @@ def test_theme_radios_report_the_choice(tab):
     assert radios["light"].isChecked()
     radios["system"].click()
     assert chosen == ["system"]
+
+
+def test_labels_read_as_words_and_the_tooltip_keeps_the_file_name(tab):
+    editor = tab.editors["media.video_extensions"]
+    assert editor.label.text() == "Video extensions"
+    assert "video_extensions under [media]" in editor.label.toolTip()
+    assert all(
+        "." not in e.label.text() or "'" in e.label.text() for e in tab.editors.values()
+    )
+
+
+def test_revert_all_puts_every_setting_back_and_saves(tab, monkeypatch):
+    tab.editors["search.model"].set_value("clip-l14")
+    tab.editors["compute.device"].set_value("cpu")
+    tab.save(ask=False)
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes
+    )
+    assert tab.revert_all() == 2
+    assert config.read_file(config.CONFIG_FILE)[0] == {}
+    assert tab.revert_all() == 0 and "already at its default" in tab.saved_note.text()
+
+
+def test_the_player_choice_is_reported(tab):
+    from shotseek.ui import player
+
+    chosen = []
+    tab.player_chosen.connect(chosen.append)
+    tab.show_player("system")
+    assert chosen == [] and "default player" in tab.player_note.text()
+    tab.player_choice.setCurrentIndex(tab.player_choice.findData(player.AUTO))
+    assert chosen == [player.AUTO]
+
+
+def test_a_hugging_face_cache_file_can_be_chosen(tab, tmp_path):
+    # the cache keeps snapshots/<rev>/<name>.safetensors as a link to blobs/<hash>
+    if os.name == "nt":
+        pytest.skip("symlinks need extra rights on Windows")
+    blob = tmp_path / "hub" / "blobs" / "1f0c9e7a"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(SAFETENSORS)
+    link = tmp_path / "hub" / "snapshots" / "abc" / "open_clip_model.safetensors"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(os.path.relpath(blob, link.parent))
+    assert tab.set_weights("clip-b32", link)
+    assert config.MODEL_WEIGHTS["clip-b32"] == link  # the link's name is kept
+    assert embed.find_weights(embed.get_spec("clip-b32")) == link
+    # and as read back from the file at the next start: the link stays a link
+    assert config._absolute(link, "models.clip-b32") == link
+    assert config._absolute(link, "paths.raw") == blob.resolve()  # others as before
+
+
+def test_a_file_that_only_looks_like_safetensors_is_refused(tab, tmp_path, monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    fake = tmp_path / "renamed.safetensors"
+    fake.write_bytes(b"\x80\x04\x95 pickle data")  # e.g. a renamed pickle
+    assert not tab.set_weights("clip-b32", fake)
+    assert "isn't in that format" in shown[-1] and not config.CONFIG_FILE.exists()
+
+
+def test_the_format_check_reads_only_the_header(tmp_path):
+    good = tmp_path / "a.safetensors"
+    good.write_bytes(SAFETENSORS)
+    assert embed.looks_like_safetensors(good)
+    too_long = tmp_path / "b.safetensors"
+    too_long.write_bytes((10**6).to_bytes(8, "little") + b"{}")  # header past the end
+    assert not embed.looks_like_safetensors(too_long)
+    assert not embed.looks_like_safetensors(tmp_path / "missing.safetensors")

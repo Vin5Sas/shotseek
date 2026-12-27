@@ -37,7 +37,8 @@ from PySide6.QtWidgets import (
 from shotseek import embed, history, library, query, store, tags
 from shotseek.searching import SearchRequest
 from shotseek.ui import searchtext
-from shotseek.ui.detail import DetailPane
+from shotseek.ui.detail import DetailPane, open_hit, reveal
+from shotseek.ui.filmstrip import FilmStrip
 from shotseek.ui.results import HIT, KIND, ResultDelegate, ResultsModel, ResultsView
 from shotseek.ui.service import Hit
 from shotseek.ui.thumbs import ThumbCache
@@ -606,6 +607,8 @@ class SearchTab(QWidget):
         self.view = ResultsView()
         self.view.setModel(self.model)
         self.view.setItemDelegate(ResultDelegate(self.view, self.thumbs, self.view))
+        self._clip_shots: dict = {}  # (collection, clip_id) -> its matching shots
+        self._strip = None
         self.view.selectionModel().currentChanged.connect(self._selected)
         self.view.clicked.connect(self._row_clicked)
         self.view.doubleClicked.connect(
@@ -674,6 +677,10 @@ class SearchTab(QWidget):
         center_layout.addWidget(drag_hint)
         self.detail = DetailPane(self.thumbs)
         self.detail.find_similar.connect(self.find_similar)
+        self.detail.player_choice = lambda: self.prefs.player
+        self.detail.more_clicked.connect(
+            lambda: self.detail.hit is not None and self.show_strip(self.detail.hit)
+        )
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setObjectName("search_split")
         self.splitter.setChildrenCollapsible(
@@ -941,6 +948,12 @@ class SearchTab(QWidget):
         fused = bool(outcome.fused_sets)
         digits = 4 if fused else 3
         hits, groups_in = outcome.hits, outcome.groups
+        self._clip_shots = {}
+        everything = [*outcome.hits, *(h for g in outcome.groups.values() for h in g)]
+        for h in sorted(everything, key=lambda h: -h.score):
+            shots = self._clip_shots.setdefault((h.collection, h.clip_id), [])
+            if all(h.shot_index != o.shot_index for o in shots):
+                shots.append(h)
         more: dict = {}
         if self.one_check.isChecked():
             hits, more = searchtext.one_per_clip(hits)
@@ -1036,11 +1049,18 @@ class SearchTab(QWidget):
             return
         if not self.view.selectionModel().isSelected(index):
             self.view.setCurrentIndex(index)
-        hits = self._selected_hits()
-        hit = index.data(HIT)
+        menu = self._hit_menu(index.data(HIT), self._selected_hits())
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+
+    def _hit_menu(self, hit, hits: list) -> QMenu:
+        """The right-click menu for a result (the grid's and the film strip's)."""
+        hits = hits or [hit]
         menu = QMenu(self)
         clip = QApplication.clipboard()
-        menu.addAction("Copy path", self.copy_paths)
+        menu.addAction(
+            "Copy path",
+            lambda: clip.setText("\n".join(searchtext.path_text(h) for h in hits)),
+        )
         menu.addAction(
             "Copy path + timecode",
             lambda: clip.setText(
@@ -1055,12 +1075,40 @@ class SearchTab(QWidget):
         )
         menu.addSeparator()
         found = hit.file is not None and hit.file.is_file()
-        reveal = menu.addAction(self.detail.reveal_button.text(), self.detail._reveal)
-        play = menu.addAction("Open in player", self.detail._open)
-        reveal.setEnabled(found)
+        reveal_action = menu.addAction(
+            self.detail.reveal_button.text(), lambda: reveal(hit.file)
+        )
+        play = menu.addAction(
+            "Open in player", lambda: open_hit(hit, self.prefs.player)
+        )
+        reveal_action.setEnabled(found)
         play.setEnabled(found)
         menu.addAction("Find similar", lambda: self.find_similar(hit))
-        menu.exec(self.view.viewport().mapToGlobal(pos))
+        shots = self._clip_shots.get((hit.collection, hit.clip_id), [])
+        if len(shots) > 1:
+            menu.addSeparator()
+            menu.addAction(
+                f"Show all {len(shots)} matching shots of this clip…",
+                lambda: self.show_strip(hit),
+            )
+        return menu
+
+    def show_strip(self, hit) -> None:
+        """A floating strip with every matching shot of hit's clip, best first."""
+        shots = self._clip_shots.get((hit.collection, hit.clip_id), [])
+        if len(shots) < 2:
+            return
+        if self._strip is not None:
+            self._strip.close()
+        strip = FilmStrip(shots, self.thumbs, self.model.digits, self)
+        strip.chosen.connect(self._show_hit)
+        strip.opened.connect(lambda h: open_hit(h, self.prefs.player))
+        strip.menu_requested.connect(
+            lambda h, chosen, pos: self._hit_menu(h, chosen).exec(pos)
+        )
+        strip.destroyed.connect(lambda *_: setattr(self, "_strip", None))
+        self._strip = strip
+        strip.show()
 
     def _show_message(self, text: str) -> None:
         self.message.setText(text)
@@ -1076,12 +1124,16 @@ class SearchTab(QWidget):
     def _selected(self, current, _previous=None) -> None:
         if not current.isValid() or current.data(KIND) != "hit":
             return
-        hit = current.data(HIT)
+        self._show_hit(current.data(HIT))
+
+    def _show_hit(self, hit) -> None:
         variant = self.last_outcome.variant if self.last_outcome else None
         info = self.service.shot(
             hit.collection, hit.clip_id, hit.shot_index, variant, self.tag_source()
         )
         self.detail.show_shot(hit, info)
+        shots = len(self._clip_shots.get((hit.collection, hit.clip_id), []))
+        self.detail.set_more(shots if self.one_check.isChecked() else 0)
 
     def find_similar(self, hit) -> None:
         self.bar.edit.clear()

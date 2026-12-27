@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shotseek.ui import searchtext
+from shotseek.ui import player, searchtext
 from shotseek.ui.widgets import Chip, FlowLayout, TimelineStrip
 
 BIG = QSize(480, 270)
@@ -49,11 +49,13 @@ class DetailPane(QScrollArea):
     """Shows one shot; empty until a result is selected."""
 
     find_similar = Signal(object)  # the Hit
+    more_clicked = Signal()  # "All N matching shots" pressed
 
     def __init__(self, thumbs, parent=None):
         super().__init__(parent)
         self.thumbs = thumbs
         self.hit = None
+        self.player_choice = lambda: player.AUTO  # the search tab hands in the pref
         self.info = None
         self._frame = 0
         self.setWidgetResizable(True)
@@ -104,6 +106,13 @@ class DetailPane(QScrollArea):
         )
         self.similar_button = QPushButton("Find similar")
         self.similar_button.setToolTip("Search for shots that look like this one")
+        self.more_button = QPushButton()
+        self.more_button.setToolTip(
+            "One result per clip shows this clip's best shot; this opens a strip with "
+            "all its matching shots and their scores"
+        )
+        self.more_button.clicked.connect(lambda: self.more_clicked.emit())
+        self.more_button.hide()
         self.reveal_button.clicked.connect(self._reveal)
         self.open_button.clicked.connect(self._open)
         self.copy_button.clicked.connect(self._copy)
@@ -144,6 +153,7 @@ class DetailPane(QScrollArea):
         inner.addWidget(self.also)
         inner.addWidget(self.missing)
         inner.addLayout(buttons)
+        inner.addWidget(self.more_button)
         layout.addWidget(self.parts)
         layout.addStretch(1)
         self.parts.hide()
@@ -295,17 +305,29 @@ class DetailPane(QScrollArea):
 
     # --- actions -------------------------------------------------------------------------
 
+    def set_more(self, shots: int) -> None:
+        """Offer the strip of this clip's matching shots, if it has more than one."""
+        self.more_button.setText(f"All {shots} matching shots of this clip ▸")
+        self.more_button.setVisible(shots > 1)
+
     def _reveal(self) -> None:
         if self.hit and self.hit.file and self.hit.file.is_file():
             reveal(self.hit.file)
 
     def _open(self) -> None:
-        if self.hit and self.hit.file and self.hit.file.is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.hit.file)))
+        if self.hit is not None:
+            open_hit(self.hit, self.player_choice())
 
     def _copy(self) -> None:
         if self.hit:
             QGuiApplication.clipboard().setText(searchtext.path_text(self.hit))
+
+
+def open_hit(hit, choice: str = player.AUTO) -> str | None:
+    """Open a result's clip at its shot's start (where the player allows it)."""
+    if hit.file is None or not hit.file.is_file():
+        return None
+    return player.open_clip(hit.file, hit.start_s, choice)
 
 
 def reveal_label() -> str:
