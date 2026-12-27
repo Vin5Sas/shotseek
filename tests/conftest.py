@@ -1,8 +1,24 @@
 """Keep every test independent of the developer's own settings, registry and data."""
 
+import faulthandler
+import os
+
 import pytest
 
 from shotseek import config, ingest
+
+# A test that runs longer than this is stuck: Python's built-in faulthandler prints
+# where every thread is (so the log shows the exact line), then ends the run instead
+# of letting CI wait for hours. Override with SHOTSEEK_TEST_TIME_LIMIT (seconds).
+TEST_TIME_LIMIT_S = int(os.environ.get("SHOTSEEK_TEST_TIME_LIMIT", "180"))
+
+
+@pytest.fixture(autouse=True)
+def _time_limit():
+    faulthandler.dump_traceback_later(TEST_TIME_LIMIT_S, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
 
 # The real clip folders, kept for the few read-only checks that compare a manifest
 # with the clips on disk (tests/test_manifest.py). Every other test gets throwaway

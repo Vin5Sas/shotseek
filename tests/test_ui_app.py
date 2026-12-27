@@ -315,25 +315,53 @@ def _env(tmp_path, **extra):
     return env
 
 
+# The app runs as its own process here. Its output goes to a file, never a pipe: on
+# Windows the venv's python.exe is a small launcher that starts the real Python as a
+# child, and a child left holding a pipe would make the test wait on it forever.
+
+
+def _out_file(tmp_path) -> Path:
+    return tmp_path / f"app-output-{time.monotonic_ns()}.txt"
+
+
 def _start(tmp_path, *args, **extra):
-    return subprocess.Popen(
-        [sys.executable, "-c", _LAUNCH, "ui", *args],
-        env=_env(tmp_path, **extra),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    out = _out_file(tmp_path)
+    with out.open("w", encoding="utf-8") as handle:  # the child keeps its own copy
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LAUNCH, "ui", *args],
+            env=_env(tmp_path, **extra),
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
+    proc.output_file = out
+    return proc
+
+
+def _stop(proc, timeout=20) -> None:
+    """End the app and anything it started (on Windows: the launcher's child too)."""
+    if proc.poll() is None:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        else:
+            proc.kill()
+    proc.wait(timeout=timeout)
 
 
 def _run(tmp_path, *args, timeout=60, **extra):
-    return subprocess.run(
-        [sys.executable, "-c", _LAUNCH, "ui", *args],
-        env=_env(tmp_path, **extra),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    """Run the app to the end; like subprocess.run, but it can never hang on a pipe."""
+    proc = _start(tmp_path, *args, **extra)
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop(proc)
+        raise
+    text = proc.output_file.read_text(encoding="utf-8", errors="replace")
+    return subprocess.CompletedProcess(proc.args, code, text, "")
 
 
 def _report(out: str) -> dict:
@@ -355,7 +383,8 @@ def _wait_running(tmp_path, proc, timeout=30):
             time.sleep(0.5)  # past start-up, into the event loop
             return
         if proc.poll() is not None:
-            pytest.fail(f"the app exited early: {proc.stdout.read()}")
+            output = proc.output_file.read_text(encoding="utf-8", errors="replace")
+            pytest.fail(f"the app exited early: {output}")
         time.sleep(0.05)
     pytest.fail("the app did not start")
 
@@ -407,8 +436,7 @@ def test_a_second_start_raises_the_first_window(tmp_path):
             time.sleep(0.1)
         assert "bringing it to the front" in _log(tmp_path)
     finally:
-        first.terminate()
-        first.wait(timeout=20)
+        _stop(first)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
@@ -426,8 +454,7 @@ def test_a_stop_signal_closes_cleanly(tmp_path, sig):
 def test_after_a_hard_kill_the_next_start_works(tmp_path):
     proc = _start(tmp_path, "--quit-after", "30000")
     _wait_running(tmp_path, proc)
-    proc.kill()  # kill -9 on macOS/Linux, TerminateProcess on Windows
-    proc.wait(timeout=15)
+    _stop(proc)  # a hard kill: kill -9 on macOS/Linux, taskkill /F /T on Windows
     again = _run(tmp_path, "--quit-after", "200", "--self-test")
     assert again.returncode == 0, again.stdout + again.stderr
     assert "already open" not in again.stdout
@@ -450,3 +477,40 @@ def test_without_pyside6_the_cli_explains(monkeypatch):
         os.environ.update(saved)
     assert result.exit_code == 1
     assert not Path(config.LOCKS_DIR / "shotseek-ui.qlock").exists()
+
+
+# --- where Qt's plugins are, on each system ---------------------------------------------------
+
+
+def test_plugins_are_found_in_either_pyside6_layout(tmp_path, monkeypatch):
+    import PySide6
+
+    def fake_package(*parts):
+        package = tmp_path / "-".join(parts) / "PySide6"
+        (package.joinpath(*parts) / "platforms").mkdir(parents=True)
+        monkeypatch.setattr(PySide6, "__file__", str(package / "__init__.py"))
+        return package
+
+    windows = fake_package("plugins")  # Windows wheels: PySide6/plugins
+    assert qt_safety.pyside_plugins_dir() == windows.resolve() / "plugins"
+    unix = fake_package("Qt", "plugins")  # macOS and Linux: PySide6/Qt/plugins
+    assert qt_safety.pyside_plugins_dir() == unix.resolve() / "Qt" / "plugins"
+
+
+def test_missing_plugins_stop_with_a_message_not_a_hang(tmp_path, monkeypatch):
+    import PySide6
+
+    empty = tmp_path / "PySide6"
+    empty.mkdir()
+    monkeypatch.setattr(PySide6, "__file__", str(empty / "__init__.py"))
+    with pytest.raises(qt_safety.QtSafetyError, match="uv sync --extra ui"):
+        qt_safety.pyside_plugins_dir()
+
+
+def test_the_real_plugin_folder_holds_the_platform_in_use():
+    import PySide6
+
+    folder = qt_safety.pyside_plugins_dir()
+    assert folder.is_relative_to(Path(PySide6.__file__).resolve().parent)  # its own
+    names = [p.name.lower() for p in (folder / "platforms").iterdir()]
+    assert any("offscreen" in n for n in names)  # what the tests (and CI) draw with

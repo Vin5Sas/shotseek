@@ -68,6 +68,28 @@ def test_a_job_runs_the_real_cli_and_streams_its_output(qapp, child_env):
     assert job.code == 0 and any("--watch" in line for line in seen)
 
 
+def test_job_output_is_plain_text_even_when_colour_is_forced(
+    qapp, child_env, monkeypatch
+):
+    # GitHub Actions, FORCE_COLOR or PY_COLORS make the CLI library colour its output
+    # even into a pipe; the log window must still get plain text
+    for name in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS"):
+        monkeypatch.setenv(name, "1")
+    job = jobs.CliJob(["sync", "--help"])
+    job.start()
+    assert wait_for(lambda: job.code is not None)
+    assert job.code == 0 and any("--watch" in line for line in job.lines)
+    assert not any("\x1b" in line for line in job.lines)
+
+
+def test_escape_sequences_are_stripped_from_lines():
+    coloured = "\x1b[1;36m-\x1b[0m\x1b[1;36m-watch\x1b[0m"
+    link = "\x1b]8;id=1;file:///x\x1b\\shown\x1b]8;;\x1b\\"
+    assert jobs.plain(coloured) == "--watch"
+    assert jobs.plain(link) == "shown"
+    assert jobs.plain("plain [1;36m text") == "plain [1;36m text"  # no ESC: untouched
+
+
 def test_arguments_reach_the_command_untouched(qapp, child_env, monkeypatch):
     monkeypatch.setattr(
         jobs, "LAUNCH", "import sys, json; print(json.dumps(sys.argv[1:]))"

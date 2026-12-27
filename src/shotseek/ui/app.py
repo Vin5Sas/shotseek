@@ -51,7 +51,12 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
     log.info("starting shotseek %s (Qt %s)", __version__, qVersion())
     if removed:
         log.info("ignored environment variables: %s", ", ".join(removed))
-    qt_safety.restrict_plugin_paths()
+    try:
+        qt_safety.restrict_plugin_paths()
+    except qt_safety.QtSafetyError as exc:  # a clear message instead of Qt failing
+        log.error("%s", exc)
+        errors.remove_logging()
+        raise QtMissing(str(exc)) from None
     app = QApplication.instance() or QApplication(sys.argv[:1])
     qt_safety.restrict_after_start(app)
     app.setApplicationName("shotseek")

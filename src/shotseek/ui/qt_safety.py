@@ -46,11 +46,34 @@ def harden_environment(environ: MutableMapping[str, str] | None = None) -> list[
     return removed
 
 
+class QtSafetyError(RuntimeError):
+    pass
+
+
+# Where PySide6 keeps Qt's plugins, inside its own package folder:
+#   macOS and Linux: PySide6/Qt/plugins      Windows: PySide6/plugins
+PLUGIN_FOLDERS = (("Qt", "plugins"), ("plugins",))
+
+
 def pyside_plugins_dir() -> Path:
-    """PySide6's own plugin folder (inside the installed package)."""
+    """PySide6's own plugin folder (inside the installed package).
+
+    Only these two places inside PySide6's folder are ever used. If neither holds a
+    platforms folder, this stops with a clear message: left to itself, Qt would fail
+    to start and, on Windows, show a message box waiting for a click.
+    """
     import PySide6
 
-    return Path(PySide6.__file__).resolve().parent / "Qt" / "plugins"
+    package = Path(PySide6.__file__).resolve().parent
+    for parts in PLUGIN_FOLDERS:
+        folder = package.joinpath(*parts)
+        if (folder / "platforms").is_dir():
+            return folder
+    raise QtSafetyError(
+        f"Qt's plugins weren't found in {package} (looked in "
+        f"{', '.join('/'.join(p) for p in PLUGIN_FOLDERS)}). Reinstall the app's "
+        "extra: uv sync --extra ui"
+    )
 
 
 def restrict_plugin_paths() -> list[str]:

@@ -15,6 +15,7 @@ half-written either way).
 """
 
 import os
+import re
 import signal
 import sys
 
@@ -29,6 +30,19 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
+
+# terminal escape sequences (colours, cursor moves): never shown in the log window
+_ESCAPES = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # colours and cursor moves: ESC [ ... letter
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # links and titles: ESC ] ... BEL or ESC \
+    r"|\x1b[@-_]"  # any other two-character sequence
+)
+
+
+def plain(line: str) -> str:
+    """The text of a line without terminal escape sequences."""
+    return _ESCAPES.sub("", line)
+
 
 LAUNCH = "import sys; from shotseek.cli import app; sys.argv[0] = 'shotseek'; app()"
 KILL_AFTER_MS = 5000
@@ -51,6 +65,12 @@ class CliJob(QObject):
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUNBUFFERED", "1")  # lines arrive as they are printed
+        # plain text: the log window isn't a terminal. FORCE_COLOR, PY_COLORS or
+        # GITHUB_ACTIONS make the CLI library colour its output even into a pipe
+        for name in ("FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
+            env.remove(name)
+        env.insert("NO_COLOR", "1")
+        env.insert("_TYPER_FORCE_DISABLE_TERMINAL", "1")
         env.insert("COLUMNS", "120")
         self.proc.setProcessEnvironment(env)
         self.proc.readyReadStandardOutput.connect(self._read)
@@ -104,16 +124,16 @@ class CliJob(QObject):
         text = text.replace("\r\n", "\n")
         *complete, self._partial = text.split("\n")
         for line in complete:
-            shown = line.split("\r")[
-                -1
-            ]  # a progress line rewritten with \r: keep the last
+            # a progress line rewritten with \r: keep the last version
+            shown = plain(line.split("\r")[-1])
             self.lines.append(shown)
             self.output.emit(shown)
 
     def _done(self, code: int, status) -> None:
         if self._partial:
-            self.lines.append(self._partial)
-            self.output.emit(self._partial)
+            shown = plain(self._partial.split("\r")[-1])
+            self.lines.append(shown)
+            self.output.emit(shown)
             self._partial = ""
         crashed = status == QProcess.ExitStatus.CrashExit
         self.code = -1 if crashed else code
