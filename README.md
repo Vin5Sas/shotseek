@@ -11,8 +11,8 @@ CLIP-family models, stores everything in SQLite, and searches the embeddings exa
 
 > **Status: in development.** Ingest, indexing, text and image search, exclusions,
 > automatic tags, optional captions from a vision-language model and library management
-> (collections, sync, clean, uninstall) work from the command line. A Gradio UI and a
-> larger evaluation are next. See [Roadmap](#roadmap).
+> (collections, sync, clean, uninstall) work from the command line and in an optional
+> desktop app. A larger evaluation is next. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -52,6 +52,8 @@ CLIP-family models, stores everything in SQLite, and searches the embeddings exa
   manifest; settings such as the crop method and the exclusion weight were chosen this way.
 - **Local models only:** weights are loaded from files already on disk (`.safetensors` only);
   shotseek never downloads a model and makes no network connections (see [Security](#security)).
+- **An optional desktop app:** search, browse, manage collections, exchange captions and edit
+  settings in a native window (Qt) on macOS, Windows and Linux (see [Desktop app](#desktop-app)).
 
 ## Quickstart
 
@@ -69,6 +71,43 @@ uv run shotseek search "a bonfire at night"
 
 A **collection** is a named folder of clips (subfolders included). Each collection has its own
 index in `data/index/<collection>/`. Re-running any command only processes what changed.
+
+## Desktop app
+
+An optional native app does everything above in one window. It's an extra, so the command
+line works without it:
+
+```bash
+uv sync --extra ui      # adds Qt (PySide6-Essentials, LGPL): a 116 MB download
+uv run shotseek ui      # opens the app
+```
+
+Qt takes about 350 MB on disk on macOS (its package holds both Apple Silicon and Intel code)
+and about 250 MB on Linux. A plain `uv sync` removes it again; the command line is unaffected.
+To stop the app: close the window (Cmd+Q / Ctrl+Q), or Ctrl+C in its terminal; if it ever
+freezes, `pkill -f "shotseek ui"` (Task Manager on Windows).
+
+- **Search:** words, `-exclusions`, example images (drag them onto the bar) and tag filters;
+  results as a grid with scores, a "weaker matches" line, the last 5 searches, results grouped
+  by collection and **one result per clip** (with a strip of the clip's other matching shots).
+  Double-click opens the clip **at the shot** in VLC, mpv or IINA when one is installed (the
+  system's default player can only start at the beginning). Drag results into Finder, an
+  editor or ComfyUI: always as copies.
+- **Browse:** every shot in a table with its tags from captions and from CLIP side by side,
+  where they disagree, a filter (`tag:night`) and CSV export.
+- **Library:** add folders, untick subfolders to leave them out (each becomes a rule), choose the
+  model for a first index or add another, sync, watch and clean, each shown before it runs.
+- **Captions:** export keyframes for a vision model, check and import its answers, drop sets.
+- **Settings:** every setting with what it does; changes are written to `shotseek.toml`
+  line by line (comments kept, previous file backed up) so the app and the command line agree;
+  model file locations; dark, light or system appearance; the video player.
+
+The app is built to be safe on a studio machine: it opens no network connection and starts no
+server (one copy at a time is ensured with a lock file), loads Qt plugins only from Qt's own
+folder, runs long jobs as the same `shotseek` commands in separate processes (no shell), and
+shows any unexpected error in a dialog while logging it to `data/cache/logs/ui.log`. Its own
+files are `data/cache/ui.json` (window and choices) and those logs; `shotseek uninstall`
+removes them with the rest.
 
 ## Searching
 
@@ -204,7 +243,9 @@ collection = "stock"      # used when --collection is not given
 ```
 
 The file is read as data only (Python's `tomllib`); a typo in a value stops shotseek with a
-clear message instead of being ignored.
+clear message instead of being ignored. The desktop app's Settings tab edits the same file: it
+changes only the lines you changed, keeps your comments, checks the result before writing and
+keeps the previous file in `data/cache/settings_backups/` (the newest 5).
 
 ## Keeping up to date
 
@@ -215,7 +256,8 @@ shotseek clean                      # what could be freed; add --yes to delete
 ```
 
 - **sync** reuses the ingest options you last used for each collection and keeps every model
-  variant the collection is indexed with up to date. Unchanged files are recognised by size
+  variant the collection is indexed with up to date. `sync --model clip-l14 --crop multicrop`
+  adds a model to a collection (its keyframes are reused) or chooses the model of a first index. Unchanged files are recognised by size
   and modification time and are not read again.
 - **--watch** polls (it works the same on every system and on network drives) and prints its
   process ID with how to stop it: Ctrl+C, or `kill PID` (`kill -9 PID` to force).
@@ -259,7 +301,8 @@ its `.venv`), remove any `SHOTSEEK_*` lines from your shell profile, and optiona
 | `shotseek probe --media DIR [--save]` | Resolution, frame rate, duration, orientation of every video |
 | `shotseek shots --media DIR [--keyframes]` | Detect shots (quick check; nothing saved unless `--keyframes`) |
 | `shotseek ingest [--collection NAME] [--dry-run]` | Incremental ingest: probe, shots, keyframes, tables |
-| `shotseek sync [--all] [--watch SECONDS]` | Ingest and index in one step; optionally keep watching |
+| `shotseek sync [--all] [--watch SECONDS] [--model M]` | Ingest and index in one step; optionally keep watching or add a model |
+| `shotseek ui` | The desktop app (needs `uv sync --extra ui`; see [Desktop app](#desktop-app)) |
 | `shotseek collections add\|list\|remove\|exclude\|include\|rules` | Named folders and their rules (see [Collections](#collections-and-settings)) |
 | `shotseek clean [--yes] [--variant M] [--purge NAME]` | Free space: shows first, deletes with `--yes` |
 | `shotseek config [--init]` | Every setting and where it came from; write a template |
@@ -293,12 +336,22 @@ lists them all.
 | `clip-b32` (default) | OpenCLIP ViT-B/32, LAION-2B | 512 | `laion/CLIP-ViT-B-32-laion2B-s34B-b79K` |
 | `clip-l14` | OpenCLIP ViT-L/14, LAION-2B | 768 | `laion/CLIP-ViT-L-14-laion2B-s32B-b82K` |
 
-shotseek looks for weights in this order: a file given with `--weights PATH`; the Hugging Face
-cache (`HF_HOME`); `$HF_HOME/manual/<repository name in lower case>/`. If the file is missing,
-the error message prints the exact download command. Downloading is always your decision:
+shotseek looks for weights in this order: a file given with `--weights PATH`; the file set for
+that model in `shotseek.toml` (or `$SHOTSEEK_WEIGHTS_CLIP_B32`, ...); the Hugging Face cache
+(`HF_HOME`); `$HF_HOME/manual/<repository name in lower case>/` (a symbolic link there works too).
+A file is used only if it is named `.safetensors`; the app also checks that it starts like
+one. If the file is missing, the error message prints the exact download command. Downloading
+is always your decision:
 
 ```bash
 HF_HUB_OFFLINE=0 uv run hf download laion/CLIP-ViT-B-32-laion2B-s34B-b79K open_clip_model.safetensors
+```
+
+To use weights kept elsewhere, such as a shared models folder:
+
+```toml
+[models]
+clip-b32 = "/Volumes/Models/clip/open_clip_model.safetensors"
 ```
 
 A collection can hold vectors from several models and crop methods side by side, stored as
@@ -319,6 +372,8 @@ shotseek/
   src/shotseek/        the package
     cli.py             command-line interface (Typer)
     config.py          settings: shotseek.toml, environment variables, defaults
+    settings_file.py   safe line-by-line edits of shotseek.toml (used by the app)
+    searching.py       one search, shared by the command line and the app
     library.py         collections registry (data/collections.toml) and their rules
     scan.py            walking a collection: include/exclude rules, unreadable folders
     locks.py           one writer per collection (OS file locks)
@@ -338,6 +393,9 @@ shotseek/
     bench.py           search benchmark on random vectors (python -m shotseek.bench)
     manifest.py        schema-driven CSV validation
     synth.py           synthetic test sequences with known transitions
+    ui/                the desktop app (Qt): one module per tab, plus the shared parts:
+                       service.py (the only bridge to the engine), qt_safety.py,
+                       workers.py and jobs.py (background work), errors.py, prefs.py
   tests/               pytest suite (generates its own test video; uses a fake model)
   notebooks/           exploration: 01 CLIP embeddings, 02 shot-detection comparison
   docs/                labelling guide
@@ -369,6 +427,10 @@ shotseek is meant to be safe to point at any folder and to run on a studio machi
   point outside a collection (`..` and absolute paths elsewhere are refused).
 - **Imported files are data:** caption results, manifests and images are size-limited and
   validated before use; nothing in them is ever executed.
+- **The desktop app** opens no network connection and no local server, ignores Qt plugin
+  paths from the environment, starts only the `shotseek` command itself (and, to play a clip,
+  VLC, mpv or IINA from their standard places), always with argument lists rather than a
+  shell, and ends its background jobs when you quit.
 - **If you run a captioning server** for `captions export`: bind it to this machine only
   (`--host 127.0.0.1`, many servers default to all networks), require an API key (browser
   pages can otherwise reach local servers), keep it in its own project environment, and stop
@@ -413,11 +475,20 @@ descriptions, schemas and answer keys. Clips with unknown licences are never inc
   interval, and each check lists the collection's folders (cheap, but not free on huge trees).
 - **Search shows one path for duplicates:** identical copies are stored once and found under
   the first path.
+- **Camera flashes can split a shot:** a one- or two-frame white flash can be taken as a cut,
+  so one continuous clip may appear as several shots ("One result per clip" in the app keeps
+  them together). Flash handling is to be measured in M7.
+- **Short shots get one keyframe:** a shot under about 10 s is represented by one image, so a
+  shot that moves between very different places may be found for only one of them.
+- **Scores are relative:** CLIP gives every shot a score, so a search for something absent
+  still returns the closest shots. A "no strong match" threshold is planned for M7.
+- **Opening at the shot** needs VLC, mpv or IINA; the system's default player opens at the
+  start of the clip.
 
 ## Development
 
 ```bash
-uv sync                        # install, including dev tools
+uv sync --extra ui             # install, including dev tools and the desktop app
 uv run pre-commit install      # run ruff and nbstripout automatically on each commit
 uv run pytest -q               # tests (a real-model test runs only where the weights exist)
 uv run ruff check . && uv run ruff format --check .
@@ -426,7 +497,9 @@ uv run python -m shotseek.bench   # search speed on random vectors; no downloads
 
 To look inside an index: `sqlite3 data/index/<collection>/shotseek.db ".schema"`.
 
-CI (GitHub Actions) runs the same pre-commit checks and the test suite on every push.
+CI (GitHub Actions) runs the same pre-commit checks and the test suite on every push, on
+Linux, macOS and Windows, including the desktop app's tests with no screen (Qt's offscreen
+mode).
 Commit messages: `feat: ...` for features, `fix: ...` for corrections, `chore: ...` for
 housekeeping. See [CHANGELOG.md](CHANGELOG.md) for progress by milestone.
 
@@ -441,13 +514,16 @@ housekeeping. See [CHANGELOG.md](CHANGELOG.md) for progress by milestone.
   caption tags, keyword search (measured; opt-in)
 - [x] M5 library management: settings file, collections with include/exclude rules,
   multi-collection search, sync and watch, clean, estimates and time left, uninstall
-- [ ] M6 Gradio UI (local only)
+- [x] M6 desktop app (Qt): Search, Browse, Library, Captions and Settings
 - [ ] M7 evaluation and a calibration bench: harder queries, compare models, crops and caption
-  sets on your own sample and apply the winners; CLIP vs SigLIP 2; caption text embeddings
+  sets on your own sample and apply the winners; exclusion modes, a "no strong match" threshold,
+  flash-proof shot detection with more keyframes for shots that change, CLIP tag vocabulary;
+  CLIP vs SigLIP 2; caption text embeddings
 - [ ] M8 release: demo, docs, Colab notebook
 
-After the first release: live captioning from a local server, video-clip queries, and search
-by spoken dialogue.
+After the first release: live captioning from a local server, video-clip queries, search by
+spoken dialogue, merging shots and correcting tags by hand, identity search (opt-in, local),
+and searching only the newest version or within a path.
 
 ## Licence
 

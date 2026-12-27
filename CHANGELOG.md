@@ -6,6 +6,77 @@ follow [Semantic Versioning](https://semver.org/) from the first release.
 
 ## [Unreleased]
 
+### M6: desktop app
+
+#### Added
+- `shotseek ui`: an optional native desktop app (Qt for Python, PySide6-Essentials 6.12.1,
+  LGPL), installed with `uv sync --extra ui`. Tabs: Search, Browse, Library, Captions,
+  Settings (Bench arrives with M7). Dark by default, with light and system appearances.
+- **Search tab:** words, exclusions (`-smoke`, `not:`, quoted phrases), example images by
+  file or drag and drop, tag filters with their source (CLIP or a caption set), the last 5
+  searches, a "weaker matches below" line (score gap 0.05, chosen from a calibration of 35
+  queries), "Show N more", results grouped by collection (foldable) and one result per clip
+  with a strip of the clip's other matching shots. Collections that can't be searched with
+  the chosen model are skipped with a note naming the models they do have.
+- **Details pane:** keyframes, the clip's shot timeline, tags with their source, caption,
+  Show in Finder / Explorer / folder, Open in player, Copy path, Find similar.
+- **Open at the shot:** VLC, mpv or IINA, when installed, start at the shot's first frame;
+  otherwise the system's default player opens the clip. Choice in Settings.
+- **Browse tab:** every shot of a collection with tags from captions and from CLIP side by
+  side, the tag groups where they disagree, a filter (`tag:night`) and CSV export (a folder
+  you pick, a descriptive file name, never overwriting, formula-safe cells).
+- **Library tab:** add and remove collections, a folder tree where unticking a folder adds a
+  rule, "leave out folders named this", rules list, folders that can't be read; Sync now,
+  Watch, Review and clean (preview first); the model for a first index or another model to
+  add; collections indexed without a registered folder are listed and can be registered.
+- **Captions tab:** caption sets, export (with `--missing-only`), check and import, drop
+  (always asks); choosing a results file selects the collection it was exported from.
+- **Settings tab:** every setting with its source; edits are written to `shotseek.toml`
+  line by line (comments kept, the result checked before writing, the previous file kept in
+  `data/cache/settings_backups/`, newest 5), Revert all to defaults, model file locations,
+  appearance, video player, and where shotseek keeps things.
+- `[models]` in `shotseek.toml` (or `$SHOTSEEK_WEIGHTS_CLIP_B32` / `_L14`): where a model's
+  weights are, looked at before the Hugging Face cache. A path set but missing is an error.
+- `sync --model M [--crop C]`: add a model to a collection, or choose a first index's model.
+- `captions export` writes `export.json` (which collection the keyframes are from);
+  `captions import` names the right collection when every key belongs to another one.
+- Tooltips on every tab, control and column heading.
+
+#### Changed
+- Search runs through one shared module (`searching.py`) for the command line and the app.
+  A golden test of 32 commands proved the output unchanged, and the held-out evaluation gave
+  identical numbers before and after (mAP 0.915 / 0.690 / 0.896 with B/32).
+- Ingest skips files still being copied (size or time changed in the last 10 s) and
+  re-checks each file after processing; the old version of a file being overwritten is kept.
+- Index and table writes use unique temporary names and tolerate a reader holding the old
+  file (Windows); index opens are retried; temporary files older than an hour are cleaned.
+- Database upgrades run in one transaction after a backup (`index.db.v<N>.bak`); an index
+  from a newer shotseek is never touched.
+
+#### Fixed (found while building the app)
+- A button's hidden `checked=False` argument reached real parameters: CSV export wrote to
+  standard input ("Bad file descriptor") and Drop deleted a caption set without asking.
+  A test now scans every UI file for this pattern.
+- Model files linked from the Hugging Face cache (`snapshots/.../x.safetensors` ->
+  `blobs/<hash>`) were resolved to the extension-less blob and refused; links are now kept.
+
+#### Security
+- No network connections and no local server: one app at a time is ensured with a lock file
+  and a small note file, not a socket. Verified by tracing system calls during the tests.
+- Qt plugin paths from the environment are ignored; plugins load only from Qt's own folder.
+- Long jobs run the `shotseek` command itself in separate processes, with argument lists
+  (no shell); Cancel stops them, and quitting ends them (force-stopped after 5 s).
+- Unexpected errors are shown in a dialog and logged to `data/cache/logs/ui.log` (rotated,
+  1 MB x 3); the app's choices are kept in `data/cache/ui.json`, validated on load.
+- Model files chosen in the app must be `.safetensors` and start like one (a 9-byte check).
+
+#### Decided
+- Qt over Gradio and Tkinter after audits: a native app opens no browser page or port.
+- `pad` is no longer offered in the app (it scored below `center` and `multicrop`); it stays
+  available on the command line for comparisons.
+- Unchanged: caption keyword merging stays opt-in; no defaults changed for search quality.
+  Exclusion modes, a "no strong match" threshold and flash-proof shot detection go to M7.
+
 ### M5: library management
 
 #### Added
