@@ -104,7 +104,9 @@ def holder(name: str) -> str | None:
     """Who is updating the collection, if another process is; else None.
 
     Never waits and never creates anything: no lock file means nobody ever updated
-    it. Checking takes the lock for an instant if it is free (collection_lock above
+    it. On Windows locks are enforced, so the locked first byte (and the PID written
+    there) can't be read by another process: the answer is then just "another
+    shotseek process". Checking takes the lock for an instant if it is free (collection_lock above
     retries, so that can't make a command fail).
     """
     if name in _held:  # this process holds it: not "another" process

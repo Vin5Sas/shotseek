@@ -282,7 +282,8 @@ def test_dragging_out_only_ever_copies(tab, lib):
     assert view.dragDropMode() == QListView.DragDropMode.DragOnly
     assert tab.model.supportedDragActions() == Qt.DropAction.CopyAction
     data = tab.model.mimeData([tab.model.index(0, 0)])
-    assert [u.toLocalFile() for u in data.urls()] == [str(lib / "forest.mp4")]
+    # compared as paths: Qt writes file links with / even on Windows
+    assert [Path(u.toLocalFile()) for u in data.urls()] == [lib / "forest.mp4"]
     assert "forest.mp4" in data.text()
 
 

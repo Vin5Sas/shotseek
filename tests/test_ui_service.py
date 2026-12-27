@@ -3,6 +3,7 @@
 Runs against the same fake library as the search golden test.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -236,7 +237,12 @@ def test_holder_reports_another_process_without_waiting():
         t0 = time.monotonic()
         who = locks.holder("raw")
         assert time.monotonic() - t0 < 0.5
-        assert who and who.startswith("pid ")
+        if os.name == "nt":
+            # Windows locks are enforced: the locked first byte can't be read by
+            # another process, so the holder is named without its PID
+            assert who == "another shotseek process"
+        else:
+            assert who and who.startswith("pid ")
         assert Service().busy("raw") == who
     finally:
         proc.kill()
