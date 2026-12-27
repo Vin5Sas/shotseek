@@ -106,6 +106,24 @@ QPushButton[thumb="true"]:checked { border-color: $text; }
 QFrame#toolbar { background: $panel; border-bottom: 1px solid $line; }
 QFrame#advanced { background: $panel; border-bottom: 1px solid $line; }
 QFrame#banner { background: $banner; border-bottom: 1px solid $banner_line; }
+QFrame#card { background: $panel; border: 1px solid $line; border-radius: 8px; }
+QTreeWidget, QTableView, QTableWidget, QListWidget#collections {
+    background: $field; border: 1px solid $line; border-radius: 6px;
+    alternate-background-color: $panel; selection-background-color: $line;
+    selection-color: $text;
+}
+QListWidget#collections::item { padding: 8px 6px; border-bottom: 1px solid $line; }
+QListWidget#collections::item:selected {
+    background: $line; color: $text; border-left: 3px solid $accent; padding-left: 3px;
+}
+QListWidget#collections::item:hover:!selected { background: $button; }
+QHeaderView::section {
+    background: $panel; color: $muted; border: none; border-bottom: 1px solid $line;
+    padding: 4px 8px;
+}
+QPlainTextEdit { background: $field; color: $text; border: 1px solid $line; border-radius: 6px; }
+QProgressBar { background: $line; border: none; border-radius: 3px; }
+QProgressBar::chunk { background: $accent; border-radius: 3px; }
 QFrame#banner QLabel { color: $banner_text; }
 QFrame#searchbar { background: $field; border: 1px solid $border_strong; border-radius: 8px; }
 QFrame#searchbar:focus-within { border-color: $accent; }
@@ -163,6 +181,17 @@ QRadioButton::indicator:checked {
 }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; }
 QRadioButton::indicator:disabled, QCheckBox::indicator:disabled { border-color: $line; }
+QTreeView::indicator {
+    width: 11px; height: 11px; border: 1px solid $indicator; background: $field;
+    border-radius: 3px;
+}
+QTreeView::indicator:checked { background: $accent; border-color: $accent; }
+QTreeView::indicator:indeterminate {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $field, stop:0.35 $field,
+        stop:0.36 $accent, stop:0.64 $accent, stop:0.65 $field, stop:1 $field);
+    border-color: $accent;
+}
+QTreeView::indicator:disabled { border-color: $line; }
 """)
 
 COLOURS = {

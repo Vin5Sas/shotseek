@@ -411,9 +411,46 @@ def test_a_collection_that_cannot_be_searched_is_noted_not_fatal(tab):
     tab.run_search(request)
     assert wait_for(lambda: tab._job is None and tab.workers.running == 0)
     assert tab.model.hits() and {h.collection for h in tab.model.hits()} == {"raw"}
-    notes = [r for r in tab.model.rows if isinstance(r, Divider) and r.note]
-    assert len(notes) == 1 and "'nowhere' wasn't searched" in notes[0].text
+    # pooled view: the note sits above the results, not after the weaker matches
+    assert tab.notice.isVisible() and "'nowhere' wasn't searched" in tab.notice.text()
     assert tab.last_outcome.skipped[0][0] == "nowhere"
+
+
+def test_grouped_view_has_a_section_per_collection_that_folds(tab):
+    from shotseek.ui.results import Section
+
+    tab.sidebar.collection_checks["stock"].setChecked(True)
+    request = SearchRequest(["raw", "stock", "nowhere"], "harbour", top=10)
+    tab.run_search(request)
+    assert wait_for(lambda: tab._job is None and tab.workers.running == 0)
+    tab.group_check.setChecked(True)
+    sections = [r for r in tab.model.rows if isinstance(r, Section)]
+    assert [s.name for s in sections][:2] == ["stock", "raw"]  # best collection first
+    assert sections[-1].name == "nowhere" and "wasn't searched" not in sections[-1].name
+    assert sections[-1].note and not tab.notice.isVisible()
+    stock_hits = [h for h in tab.model.hits() if h.collection == "stock"]
+    assert stock_hits == tab.last_outcome.groups["stock"]
+    row = tab.model.rows.index(sections[0])
+    tab._row_clicked(tab.model.index(row, 0))  # fold "stock"
+    assert not [h for h in tab.model.hits() if h.collection == "stock"]
+    folded = next(
+        r for r in tab.model.rows if isinstance(r, Section) and r.name == "stock"
+    )
+    assert (
+        folded.collapsed
+        and "▸" in tab.model.index(tab.model.rows.index(folded), 0).data()
+    )
+    tab._row_clicked(tab.model.index(tab.model.rows.index(folded), 0))  # unfold
+    assert [h for h in tab.model.hits() if h.collection == "stock"]
+    assert tab.prefs.group_by_collection is True
+    tab.group_check.setChecked(False)
+    assert not any(isinstance(r, Section) for r in tab.model.rows)
+
+
+def test_each_collection_keeps_its_own_best_when_grouped(lib):
+    outcome = Service().search(SearchRequest(["raw", "stock"], "desert", top=2))
+    assert len(outcome.hits) == 2  # pooled: the best two overall
+    assert {len(v) for v in outcome.groups.values()} == {2}  # grouped: two from each
 
 
 def test_service_skips_unsearchable_collections_but_one_alone_still_errors(lib):
@@ -424,6 +461,38 @@ def test_service_skips_unsearchable_collections_but_one_alone_still_errors(lib):
     assert [h.clip_path for h in outcome.hits] == [h.clip_path for h in only.hits]
     with pytest.raises(store.StoreError):
         service.search(SearchRequest(["nowhere"], "forest"))
+
+
+def test_a_skipped_collection_names_the_models_it_has(lib):
+    service = Service()
+    raw_models = service._models_of("raw")
+    assert raw_models  # the test library is indexed
+    # ask for a crop nobody has, so raw is searchable only with what it has
+    outcome = service.search(SearchRequest(["stock", "nowhere"], "forest"))
+    assert [n for n, _ in outcome.skipped] == ["nowhere"]
+    # no index at all: no model list, and nothing created on the way
+    assert service._models_of("nowhere") == []
+    assert not (config.INDEX_DIR / "nowhere").exists()
+
+
+def test_the_skip_note_says_which_model_would_include_it(lib, monkeypatch):
+    from shotseek.ui import service as service_module
+
+    real = service_module._variant_of
+
+    def only_raw(name, model, crop):
+        if name == "stock":
+            raise store.StoreError("not indexed with clip-b32+multicrop")
+        return real(name, model, crop)
+
+    monkeypatch.setattr(service_module, "_variant_of", only_raw)
+    service = Service()
+    monkeypatch.setattr(service, "_models_of", lambda name: ["clip-b32"])
+    outcome = service.search(SearchRequest(["raw", "stock"], "forest"))
+    ((name, why),) = outcome.skipped
+    assert (
+        name == "stock" and "choose a model it has in Model and crop: clip-b32" in why
+    )
 
 
 def test_show_more_adds_the_next_page_and_keeps_your_place(tab):
@@ -499,3 +568,43 @@ def test_the_exclusion_hint_is_always_visible(tab):
         and "-smoke" in tab.hint.text()
         and "not: smoke" in tab.hint.text()
     )
+
+
+def test_a_collection_with_only_weaker_matches_says_so_without_a_divider(qapp):
+    from dataclasses import fields
+
+    from shotseek.ui.results import Divider, ResultsModel, Section
+    from shotseek.ui.service import Hit
+
+    def hit(score):
+        values = {f.name: None for f in fields(Hit)}
+        return Hit(**{**values, "rank": 1, "score": score})
+
+    model = ResultsModel()
+    model.set_groups([("raw", [hit(0.9), hit(0.1)]), ("stock", [hit(0.2)])], line=0.5)
+    kinds = [type(r).__name__ for r in model.rows]
+    assert kinds == ["Section", "Hit", "Divider", "Hit", "Section", "Hit"]
+    stock = model.rows[4]
+    assert isinstance(stock, Section) and stock.weak_only
+    assert "weaker matches only" in model.data(model.index(4, 0))
+    assert 5 in model.weak_rows and not any(
+        isinstance(r, Divider) for r in model.rows[4:]
+    )
+
+
+def test_refreshing_collections_never_leaves_blank_rows(tab):
+    from PySide6.QtWidgets import QCheckBox, QLabel
+
+    def rows():
+        box = tab.sidebar.collections_box
+        return [box.itemAt(i).widget() for i in range(box.count())]
+
+    first = len(rows())
+    for _ in range(4):  # e.g. after several syncs
+        tab.reload_collections()
+        QCoreApplication.processEvents()
+    assert len(rows()) == first == len(tab.sidebar.collection_checks)
+    for row in rows():  # every row is a tick box with its count, nothing else
+        assert len(row.findChildren(QCheckBox)) == 1
+        assert len(row.findChildren(QLabel)) == 1
+    assert tab.sidebar.ticked() == ["raw"]  # the user's ticks survive a refresh

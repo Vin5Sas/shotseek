@@ -4,6 +4,11 @@ import pytest
 
 from shotseek import config, ingest
 
+# The real clip folders, kept for the few read-only checks that compare a manifest
+# with the clips on disk (tests/test_manifest.py). Every other test gets throwaway
+# folders below.
+REAL_CLIP_DIRS = {"RAW_DIR": config.RAW_DIR, "SHOT_TESTS_DIR": config.SHOT_TESTS_DIR}
+
 
 @pytest.fixture(autouse=True)
 def _isolated_settings(tmp_path_factory, monkeypatch):
@@ -28,5 +33,7 @@ def _isolated_settings(tmp_path_factory, monkeypatch):
         ("THUMBS_DIR", data / "cache" / "thumbs"),
         ("INGEST_DIR", data / "cache" / "ingest"),
         ("INDEX_DIR", data / "index"),
+        ("RAW_DIR", data / "raw"),
+        ("SHOT_TESTS_DIR", data / "shot_tests"),
     ):
         monkeypatch.setattr(config, name, value)

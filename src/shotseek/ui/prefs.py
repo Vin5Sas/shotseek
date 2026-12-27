@@ -38,6 +38,7 @@ class Prefs:
     collections: list[str] = field(default_factory=list)  # ticked in the Search sidebar
     top: int = 30  # results per search in the app
     thumb_budget_mb: int = 128  # memory for decoded thumbnails
+    group_by_collection: bool = False  # Search: one section per collection
 
     @classmethod
     def load(cls) -> "Prefs":
@@ -78,6 +79,8 @@ class Prefs:
         prefs.thumb_budget_mb = _int(
             data.get("thumb_budget_mb"), *THUMB_BUDGETS_MB, prefs.thumb_budget_mb
         )
+        if isinstance(data.get("group_by_collection"), bool):
+            prefs.group_by_collection = data["group_by_collection"]
         limit = data.get("history_limit")
         if (
             isinstance(limit, int)
@@ -98,6 +101,7 @@ class Prefs:
             "collections": self.collections,
             "top": self.top,
             "thumb_budget_mb": self.thumb_budget_mb,
+            "group_by_collection": self.group_by_collection,
         }
         file = path()
         file.parent.mkdir(parents=True, exist_ok=True)

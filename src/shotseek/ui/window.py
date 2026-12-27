@@ -1,7 +1,7 @@
 """The main window: six tabs, a theme switch, a status bar.
 
-Search works; the other tabs fill in over the next steps (Library in step 6, Browse
-and Captions in 7, Settings and Bench in 8) and say so until then.
+Search, Browse, Library and Captions work; Settings grows in step 8 and Bench
+arrives with M7 (its tab says so until then).
 """
 
 from PySide6.QtCore import QByteArray, Qt, Signal, qVersion
@@ -25,18 +25,18 @@ from PySide6.QtWidgets import (
 from shotseek import __version__, config
 from shotseek.ui import errors
 from shotseek.ui import prefs as prefs_mod
+from shotseek.ui.browse_tab import BrowseTab
+from shotseek.ui.captions_tab import CaptionsTab
+from shotseek.ui.library_tab import LibraryTab
 from shotseek.ui.search_tab import SearchTab
 
-TABS = (
-    ("Search", ""),  # the Search tab
-    (
-        "Browse",
-        "Every shot of a collection with its tags and captions. Arrives in step 7.",
-    ),
-    ("Library", "Collections, folders, sync and clean-up. Arrives in step 6."),
-    ("Captions", "Export keyframes and import captions. Arrives in step 7."),
+TABS = (  # name, placeholder text (empty: the tab is built; None: built below)
+    ("Search", ""),
+    ("Browse", ""),
+    ("Library", ""),
+    ("Captions", ""),
     ("Bench", "Your own test queries and A/B comparisons. Arrives with M7."),
-    ("Settings", None),  # built below
+    ("Settings", None),
 )
 THEME_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
 
@@ -119,9 +119,21 @@ class MainWindow(QMainWindow):
         self.tabs = PageTabs()
         self.search = SearchTab(service, prefs, reporter)
         self.search.status.connect(self.statusBar().showMessage)
+        self.browse = BrowseTab(service, prefs.thumb_budget_mb * 1024 * 1024)
+        self.library = LibraryTab(service)
+        self.captions = CaptionsTab(service)
+        self.library.changed.connect(self._library_changed)
+        self.captions.changed.connect(self._library_changed)
+        self.browse.open_in_search.connect(self._open_in_search)
+        pages = {
+            "Search": self.search,
+            "Browse": self.browse,
+            "Library": self.library,
+            "Captions": self.captions,
+        }
         for name, text in TABS:
-            if name == "Search":
-                page = self.search
+            if name in pages:
+                page = pages[name]
             else:
                 page = self._settings_page() if text is None else _placeholder(text)
             page.setObjectName(f"tab_{name.lower()}")
@@ -215,8 +227,22 @@ class MainWindow(QMainWindow):
         self.search.remember_layout()
 
     def shutdown(self, timeout_ms: int = 10_000) -> bool:
-        """Stop the tabs' background work (searches, thumbnails); True if all stopped."""
-        return self.search.shutdown(timeout_ms)
+        """Stop every tab's background work and jobs; True if all stopped in time."""
+        results = [
+            tab.shutdown(timeout_ms)
+            for tab in (self.library, self.captions, self.browse, self.search)
+        ]
+        return all(results)
+
+    def _library_changed(self) -> None:
+        """A sync, clean, caption import or collection change: refresh the other tabs."""
+        self.search.reload_collections()
+        self.browse.reload_collections()
+        self.captions.reload_collections()
+
+    def _open_in_search(self, collection: str, clip_path: str, shot: int) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.search.search_like(collection, clip_path, shot)
 
     def bring_to_front(self) -> None:
         if self.isMinimized():

@@ -160,6 +160,11 @@ def test_add_list_remove_and_round_trip(tmp_path, monkeypatch):
     (tmp_path / "data" / "cache").mkdir(parents=True)
     with pytest.raises(library.LibraryError, match="shotseek's own data"):
         library.add("cache", tmp_path / "data" / "cache")
+    # the generated shot-detection test clips are clips, so that folder may be added
+    monkeypatch.setattr(config, "SHOT_TESTS_DIR", tmp_path / "data" / "shot_tests")
+    (tmp_path / "data" / "shot_tests" / "synth").mkdir(parents=True)
+    assert library.add("shot_tests", tmp_path / "data" / "shot_tests")
+    library.remove("shot_tests")
 
     assert library.remove("other") == other.resolve()
     assert other.is_dir()  # forgetting never deletes

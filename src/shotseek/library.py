@@ -153,7 +153,10 @@ def add(name: str, folder: Path) -> Path:
             f"cannot open {folder}: {exc.strerror or exc}. {scan.permission_hint()}"
         ) from None
     data = config.DATA_DIR.resolve()
-    if _inside(folder, data) and not _inside(folder, config.RAW_DIR.resolve()):
+    # clip folders shotseek itself makes inside data/ are fine: the default clips
+    # folder and the generated shot-detection test clips
+    own_clips = (config.RAW_DIR.resolve(), config.SHOT_TESTS_DIR.resolve())
+    if _inside(folder, data) and not any(_inside(folder, c) for c in own_clips):
         raise LibraryError(f"{folder} is inside shotseek's own data folder ({data})")
     entries = load_entries()
     if name in entries:

@@ -150,7 +150,17 @@ def test_demo_manifest_is_valid(demo_schema):
     assert errors == [], "\n".join(errors)
 
 
-def test_demo_files_match_manifest(demo_schema):
+@pytest.fixture
+def real_clip_dirs(monkeypatch):
+    """Point at your real clip folders. Only for checks that READ them: they compare
+    file names with a manifest and never write, move or delete anything."""
+    from conftest import REAL_CLIP_DIRS
+
+    for name, value in REAL_CLIP_DIRS.items():
+        monkeypatch.setattr(config, name, value)
+
+
+def test_demo_files_match_manifest(demo_schema, real_clip_dirs):
     if not any(config.RAW_DIR.glob("*.mp4")):
         pytest.skip("no clips in data/raw (expected on CI)")
     rows = manifest.read_rows(config.MANIFEST)
@@ -274,7 +284,7 @@ def test_real_clips_csv_is_valid(real_schema):
     assert errors == [], "\n".join(errors)
 
 
-def test_real_clips_files_match_csv(real_schema):
+def test_real_clips_files_match_csv(real_schema, real_clip_dirs):
     real_dir = config.SHOT_TESTS_DIR / "real"
     rows = manifest.read_rows(config.SHOT_TESTS_REAL_CSV)
     if not rows or not real_dir.is_dir():

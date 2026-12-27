@@ -22,10 +22,18 @@ from shotseek import (
     ingest,
     library,
     locks,
+    scan,
     store,
     tags,
 )
-from shotseek.searching import SearchRequest, execute, open_db, prepare, search_model
+from shotseek.searching import (
+    SearchRequest,
+    ensure_caption_tags,
+    execute,
+    open_db,
+    prepare,
+    search_model,
+)
 
 # --- results ---------------------------------------------------------------------------------
 
@@ -81,6 +89,69 @@ class ShotInfo:
     fps: float | None
 
 
+@dataclass(frozen=True)
+class ShotRow:
+    """One row of the Browse table."""
+
+    clip_id: str
+    clip_path: str
+    shot_index: int
+    start_tc: str
+    end_tc: str
+    thumb: Path | None
+    caption_tags: dict[str, tuple[str, ...]]  # group -> labels, from the caption set
+    clip_tags: dict[str, tuple[str, ...]]  # group -> labels, from CLIP
+    caption: str | None
+
+    def disagreements(self) -> list[str]:
+        """Groups where both sources tagged the shot but differently."""
+        return [
+            g
+            for g in sorted(set(self.caption_tags) & set(self.clip_tags))
+            if set(self.caption_tags[g]) != set(self.clip_tags[g])
+        ]
+
+
+@dataclass
+class FolderTree:
+    """A collection's folders: videos kept and left out (counting subfolders too)."""
+
+    root: Path
+    kept: dict[str, int]  # folder ("" = the collection folder) -> videos kept
+    excluded: dict[str, int]  # folder -> videos left out by a rule
+    own_rule: dict[str, str]  # folder -> the exact-folder exclude rule leaving it out
+    unreadable: list[tuple[str, str]]  # (folder, reason)
+    include: tuple[str, ...]
+    exclude: tuple[str, ...]
+    ignore_file: tuple[
+        str, ...
+    ]  # rules from the collection's .shotseekignore (read-only)
+    problems: list[str]
+    hint: str  # what to do about unreadable folders on this system
+
+    @property
+    def total_kept(self) -> int:
+        return self.kept.get("", 0)
+
+    @property
+    def total_excluded(self) -> int:
+        return self.excluded.get("", 0)
+
+
+def folder_rule(folder: str) -> str:
+    """The rule that leaves out exactly this folder (and what's inside it).
+
+    "a/b/" names one nested folder; a top-level folder needs "a/**", because a bare
+    "a/" would match a folder called "a" at any depth (gitignore rules).
+    """
+    return f"{folder}/" if "/" in folder else f"{folder}/**"
+
+
+def named_rule(name: str) -> str:
+    """The rule that leaves out every folder with this name, at any depth."""
+    return f"**/{name.strip('/')}/"
+
+
 @dataclass
 class SearchOutcome:
     hits: list[Hit]
@@ -91,6 +162,7 @@ class SearchOutcome:
     fused_sets: list[str]
     variant: str  # model and crop that were searched
     skipped: list[tuple[str, str]] = field(default_factory=list)  # (collection, why)
+    groups: dict[str, list[Hit]] = field(default_factory=dict)  # each collection's best
 
 
 @dataclass(frozen=True)
@@ -163,6 +235,12 @@ class Service:
         hits = [
             _hit(rank, h, folders, dups) for rank, h in enumerate(result.hits, start=1)
         ]
+        names |= set(result.per_collection)
+        dups.update({n: self.duplicates(n) for n in names if n not in dups})
+        groups = {
+            name: [_hit(r, h, folders, dups) for r, h in enumerate(found, start=1)]
+            for name, found in result.per_collection.items()
+        }
         return SearchOutcome(
             hits,
             summary,
@@ -172,6 +250,7 @@ class Service:
             result.fused_sets,
             variant,
             skipped,
+            groups,
         )
 
     def _searchable(self, request: SearchRequest) -> tuple[SearchRequest, list]:
@@ -199,12 +278,37 @@ class Service:
                 _variant_of(name, model, crop)
                 usable.append(name)
             except store.StoreError as exc:
-                skipped.append((name, str(exc)))
+                has = self._models_of(name)
+                hint = (
+                    f". To include it, choose a model it has in Model and crop: "
+                    f"{', '.join(has)}"
+                    if has
+                    else ""
+                )
+                skipped.append((name, f"{exc}{hint}"))
         if not usable:  # nothing searchable: let the CLI's own error explain
             return request, []
         # the same model and crop for every collection searched (scores are only
         # comparable within one), named explicitly as with --model/--crop
         return replace(request, collections=usable, model=model, crop=crop), skipped
+
+    def _models_of(self, name: str) -> list[str]:
+        """The model variants a collection is indexed with (none if unreadable).
+
+        Never creates anything: a collection with no index file has no models.
+        """
+        if not (config.INDEX_DIR / name / store.DB_NAME).is_file():
+            return []
+        try:
+            conn, _ = open_db(name)
+        except (store.StoreError, OSError):
+            return []
+        try:
+            return list(store.indexed_models(conn))
+        except store.StoreError:
+            return []
+        finally:
+            conn.close()
 
     # --- library ---------------------------------------------------------------------------
 
@@ -369,6 +473,119 @@ class Service:
             fps=clip["fps"],
         )
 
+    # --- collections: add, remove, folder rules ---------------------------------------------
+
+    def add_collection(self, name: str, folder: Path) -> Path:
+        """Register a folder under a name (nothing is read or copied yet)."""
+        return library.add(name, folder)
+
+    def remove_collection(self, name: str) -> Path:
+        """Forget the name; the clips and shotseek's cached data are kept."""
+        return library.remove(name)
+
+    def folder_tree(self, name: str) -> FolderTree:
+        """Walk the collection's folder with its current rules (call in a worker)."""
+        entry = library.load_entries().get(name)
+        if entry is None:
+            raise library.LibraryError(f"no registered collection {name!r}")
+        found = scan.scan(entry.path, entry.include, entry.exclude)
+        kept: dict[str, int] = {}
+        excluded: dict[str, int] = {}
+
+        def add(counts, folder, n):
+            parts = [] if folder in ("", ".") else folder.split("/")
+            for i in range(len(parts) + 1):
+                key = "/".join(parts[:i])
+                counts[key] = counts.get(key, 0) + n
+
+        for folder, n in found.by_folder.items():
+            add(kept, folder, n)
+        for rel in found.excluded_keys:
+            add(excluded, rel.rsplit("/", 1)[0] if "/" in rel else "", 1)
+        own = {}
+        for folder in set(kept) | set(excluded):
+            if folder and folder_rule(folder) in entry.exclude:
+                own[folder] = folder_rule(folder)
+        ignored, problems = scan.read_ignore_file(entry.path)
+        return FolderTree(
+            root=entry.path,
+            kept=kept,
+            excluded=excluded,
+            own_rule=own,
+            unreadable=list(found.unreadable),
+            include=entry.include,
+            exclude=entry.exclude,
+            ignore_file=tuple(ignored),
+            problems=list(problems) + list(found.problems),
+            hint=scan.permission_hint() if found.unreadable else "",
+        )
+
+    def set_folder_kept(self, name: str, folder: str, keep: bool) -> None:
+        """Untick (keep=False) or tick a folder: adds or removes its exact rule."""
+        rule = folder_rule(folder)
+        _, exclude = library.rules_for(name)
+        if keep and rule in exclude:
+            library.change_rules(name, "exclude", [rule], drop=True)
+        elif not keep and rule not in exclude:
+            library.change_rules(name, "exclude", [rule])
+
+    def leave_out_named(
+        self, name: str, folder_name: str, leave_out: bool = True
+    ) -> str:
+        """Leave out (or keep again) every folder with this name, at any depth."""
+        rule = named_rule(folder_name)
+        _, exclude = library.rules_for(name)
+        if leave_out and rule not in exclude:
+            library.change_rules(name, "exclude", [rule])
+        elif not leave_out and rule in exclude:
+            library.change_rules(name, "exclude", [rule], drop=True)
+        return rule
+
+    def drop_rule(self, name: str, kind: str, pattern: str) -> None:
+        library.change_rules(name, kind, [pattern], drop=True)
+
+    # --- browse ------------------------------------------------------------------------------
+
+    def browse(
+        self, name: str, caption_set: str | None, variant: str | None
+    ) -> list[ShotRow]:
+        """Every shot of a collection with its tags and caption (call in a worker)."""
+        if not (config.INDEX_DIR / name / store.DB_NAME).is_file():
+            return []
+        conn, _ = open_db(name)
+        try:
+            sets = [r["name"] for r in store.caption_sets(conn)]
+            caption_tags: dict = {}
+            captions_by_shot: dict = {}
+            if caption_set in sets:
+                ensure_caption_tags(conn, caption_set)
+                caption_tags = _tags_by_shot(
+                    store.assigned_tags(conn, captions.tags_model(caption_set))
+                )
+                captions_by_shot = store.first_captions(conn, caption_set)
+            clip_tags: dict = {}
+            if variant and store.tags_state(conn, variant) is not None:
+                clip_tags = _tags_by_shot(store.assigned_tags(conn, variant))
+            rows = []
+            for r in store.shots_overview(conn):
+                key = (r["clip_id"], r["shot_index"])
+                rows.append(
+                    ShotRow(
+                        clip_id=r["clip_id"],
+                        clip_path=r["path"],
+                        shot_index=r["shot_index"],
+                        start_tc=r["start_tc"],
+                        end_tc=r["end_tc"],
+                        thumb=config.CACHE_DIR / r["thumb"] if r["thumb"] else None,
+                        caption_tags=caption_tags.get(key, {}),
+                        clip_tags=clip_tags.get(key, {}),
+                        caption=captions_by_shot.get(key),
+                    )
+                )
+            return rows
+        finally:
+            conn.close()
+
     # --- settings --------------------------------------------------------------------------
 
     def settings(self) -> list[SettingInfo]:
@@ -398,6 +615,14 @@ class Service:
 
     def forget_all_searches(self) -> None:
         history.clear()
+
+
+def _tags_by_shot(rows) -> dict:
+    out: dict = {}
+    for r in rows:
+        groups = out.setdefault((r["clip_id"], r["shot_index"]), {})
+        groups[r["grp"]] = (*groups.get(r["grp"], ()), r["label"])
+    return out
 
 
 def _variant_of(name: str, model: str | None, crop: str | None) -> str:

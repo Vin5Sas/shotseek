@@ -1056,6 +1056,42 @@ def shot_caption(
     return row[0] if row else None
 
 
+# --- every shot at once (read-only; the app's Browse table) ---------------------------------
+
+
+def shots_overview(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every shot with its clip path, timecodes and first keyframe's thumbnail."""
+    return conn.execute(
+        "SELECT s.clip_id, c.path, s.shot_index, s.start_tc, s.end_tc, "
+        "(SELECT k.thumb FROM keyframes k WHERE k.clip_id = s.clip_id "
+        " AND k.shot_index = s.shot_index ORDER BY k.k, k.frame LIMIT 1) AS thumb "
+        "FROM shots s JOIN clips c USING (clip_id) ORDER BY c.path, s.shot_index"
+    ).fetchall()
+
+
+def assigned_tags(conn: sqlite3.Connection, model: str) -> list[sqlite3.Row]:
+    """Every tag a source assigned, for all shots at once."""
+    return conn.execute(
+        "SELECT clip_id, shot_index, grp, label FROM tags WHERE model = ? AND assigned = 1 "
+        "ORDER BY clip_id, shot_index, grp, prob DESC",
+        (model,),
+    ).fetchall()
+
+
+def first_captions(conn: sqlite3.Connection, name: str) -> dict[tuple[str, int], str]:
+    """Each shot's first captioned keyframe's caption in a set."""
+    rows = conn.execute(
+        "SELECT k.clip_id, k.shot_index, cap.caption FROM captions cap "
+        "JOIN keyframes k ON k.id = cap.keyframe_id WHERE cap.name = ? "
+        "ORDER BY k.clip_id, k.shot_index, k.k, k.frame",
+        (name,),
+    ).fetchall()
+    out: dict[tuple[str, int], str] = {}
+    for r in rows:
+        out.setdefault((r[0], r[1]), r[2])
+    return out
+
+
 def shot_count(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM shots").fetchone()[0]
 

@@ -92,7 +92,7 @@ class DetailPane(QScrollArea):
         self.missing = _label()
         self.missing.setProperty("warning", True)
 
-        self.reveal_button = QPushButton(_reveal_label())
+        self.reveal_button = QPushButton(reveal_label())
         self.open_button = QPushButton("Open in player")
         self.copy_button = QPushButton("Copy path")
         self.copy_button.setToolTip(
@@ -303,7 +303,7 @@ class DetailPane(QScrollArea):
             QGuiApplication.clipboard().setText(searchtext.path_text(self.hit))
 
 
-def _reveal_label() -> str:
+def reveal_label() -> str:
     """The button's name in each system's own words."""
     if sys.platform == "darwin":
         return "Show in Finder"

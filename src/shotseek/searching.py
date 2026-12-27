@@ -208,6 +208,9 @@ class SearchResult:
     elapsed_ms: float
     fused_sets: list[str]  # caption sets merged in (--with-captions)
     several: bool  # more than one collection searched
+    # each collection's own best hits (up to top each), before pooling; the app's
+    # "group by collection" view shows these. The CLI prints the pooled hits only.
+    per_collection: dict[str, list[dict]] = field(default_factory=dict)
 
 
 EmbedderLoader = Callable[[str, Path | None, str], object]
@@ -336,7 +339,7 @@ def execute(plan: Plan, load_embedder: EmbedderLoader | None = None) -> SearchRe
     if req.with_captions and not parsed.describe:
         raise store.StoreError("--with-captions needs words to search for")
     qvec = query.combine(parts)
-    hits, keyframes_total, fused_sets = [], 0, []
+    hits, keyframes_total, fused_sets, per_collection = [], 0, [], {}
     for name, conn, index_dir, _ in opened:
         index = store.open_index(
             conn, index_dir, variant, "float16" if req.compact else "float32"
@@ -368,10 +371,14 @@ def execute(plan: Plan, load_embedder: EmbedderLoader | None = None) -> SearchRe
                 parsed.exclude,
                 allowed.get(name),
             )
-        hits += [{**h, "collection": name} for h in found[: req.top]]
+        mine = [{**h, "collection": name} for h in found[: req.top]]
+        per_collection[name] = mine
+        hits += mine
     hits = sorted(hits, key=lambda h: -h["score"])[: req.top]
     elapsed_ms = (time.perf_counter() - t0) * 1000
-    return SearchResult(hits, keyframes_total, elapsed_ms, fused_sets, len(opened) > 1)
+    return SearchResult(
+        hits, keyframes_total, elapsed_ms, fused_sets, len(opened) > 1, per_collection
+    )
 
 
 def resolve_collections(

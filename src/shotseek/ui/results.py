@@ -31,6 +31,17 @@ THUMB = QSize(200, 112)
 
 
 @dataclass(frozen=True)
+class Section:
+    """A collection's header in the grouped view (click it to fold the section)."""
+
+    name: str
+    count: int
+    collapsed: bool = False
+    note: str = ""  # why it wasn't searched, if it wasn't
+    weak_only: bool = False  # every result is below the line: no divider, say so
+
+
+@dataclass(frozen=True)
 class Divider:
     text: str = "weaker matches below"
     note: bool = False  # a message row (e.g. a collection that wasn't searched)
@@ -42,7 +53,7 @@ class ResultsModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows: list = []
-        self.weak_from: int | None = None  # row index of the divider
+        self.weak_rows: set[int] = set()  # rows drawn dimmer (after a divider)
         self.digits = 3
 
     def set_hits(self, hits, weaker_at: int | None, digits: int = 3, notes=()) -> None:
@@ -52,12 +63,45 @@ class ResultsModel(QAbstractListModel):
         if weaker_at is not None:
             rows.insert(weaker_at, Divider())
         rows += [Divider(text=n, note=True) for n in notes]
-        self.weak_from = weaker_at
+        self.weak_rows = (
+            set(range(weaker_at + 1, len(hits) + 1)) if weaker_at is not None else set()
+        )
         self.rows = rows
         self.endResetModel()
 
+    def set_groups(
+        self, groups, line: float | None, skipped=(), collapsed=(), digits: int = 3
+    ) -> None:
+        """One section per collection (best collection first), then the ones skipped.
+
+        line: results scoring below it count as weaker (the same line as the pooled
+        view, so "weaker" means the same everywhere); None for no divider.
+        """
+        self.beginResetModel()
+        self.digits = digits
+        rows, weak = [], set()
+        for name, hits in groups:
+            folded = name in collapsed
+            weak_only = line is not None and bool(hits) and hits[0].score < line
+            rows.append(Section(name, len(hits), folded, weak_only=weak_only))
+            if folded:
+                continue
+            divided = False
+            for hit in hits:
+                if line is not None and hit.score < line and not divided:
+                    if not weak_only:  # a divider right under the header says nothing
+                        rows.append(Divider())
+                    divided = True
+                if divided:
+                    weak.add(len(rows))
+                rows.append(hit)
+        for name, reason in skipped:
+            rows.append(Section(name, 0, False, reason))
+        self.rows, self.weak_rows = rows, weak
+        self.endResetModel()
+
     def hits(self) -> list:
-        return [r for r in self.rows if not isinstance(r, Divider)]
+        return [r for r in self.rows if not isinstance(r, (Divider, Section))]
 
     def rowCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else len(self.rows)
@@ -67,13 +111,27 @@ class ResultsModel(QAbstractListModel):
             return None
         row = self.rows[index.row()]
         if role == KIND:
+            if isinstance(row, Section):
+                return "section"
             return "divider" if isinstance(row, Divider) else "hit"
+        if isinstance(row, Section):
+            if role == HIT:
+                return row
+            if role == Qt.ItemDataRole.DisplayRole:
+                if row.note:
+                    return f"{row.name} · wasn't searched: {row.note}"
+                arrow = "▸" if row.collapsed else "▾"
+                text = f"{arrow}  {row.name} · {row.count} shot{'s' if row.count != 1 else ''}"
+                return text + (" · weaker matches only" if row.weak_only else "")
+            if role == Qt.ItemDataRole.ToolTipRole and not row.note:
+                return "Click to fold or unfold this collection's results"
+            return None
         if isinstance(row, Divider):
             return row.text if role == Qt.ItemDataRole.DisplayRole else None
         if role == HIT:
             return row
         if role == WEAK:
-            return self.weak_from is not None and index.row() > self.weak_from
+            return index.row() in self.weak_rows
         if role == Qt.ItemDataRole.DisplayRole:
             return searchtext.clip_label(row.clip_path, row.shot_index)
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -87,7 +145,7 @@ class ResultsModel(QAbstractListModel):
     def flags(self, index):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        if isinstance(self.rows[index.row()], Divider):
+        if isinstance(self.rows[index.row()], (Divider, Section)):
             return Qt.ItemFlag.ItemIsEnabled
         return (
             Qt.ItemFlag.ItemIsEnabled
@@ -102,7 +160,7 @@ class ResultsModel(QAbstractListModel):
         hits = [
             self.rows[i.row()]
             for i in indexes
-            if not isinstance(self.rows[i.row()], Divider)
+            if not isinstance(self.rows[i.row()], (Divider, Section))
         ]
         data = QMimeData()
         files = [h.file for h in hits if h.file is not None and h.file.is_file()]
@@ -133,8 +191,10 @@ class ResultDelegate(QStyledItemDelegate):
         self.mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
 
     def sizeHint(self, option, index):
-        if index.data(KIND) == "divider":
-            return QSize(max(self.view.viewport().width() - 24, CELL.width()), 34)
+        kind = index.data(KIND)
+        if kind in ("divider", "section"):
+            height = 38 if kind == "section" else 34
+            return QSize(max(self.view.viewport().width() - 24, CELL.width()), height)
         return CELL
 
     def paint(self, painter: QPainter, option, index):
@@ -142,6 +202,28 @@ class ResultDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = option.rect
+        if index.data(KIND) == "section":
+            section = index.data(HIT)
+            bold = QFont(option.font)
+            bold.setBold(True)
+            painter.setFont(bold)
+            painter.setPen(
+                self.warning if section.note else pal.color(QPalette.ColorRole.Text)
+            )
+            text_rect = r.adjusted(6, 0, -6, 0)
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                painter.fontMetrics().elidedText(
+                    index.data(), Qt.TextElideMode.ElideRight, text_rect.width()
+                ),
+            )
+            painter.setPen(QPen(pal.color(QPalette.ColorRole.Mid), 1))
+            painter.drawLine(
+                r.left() + 4, r.bottom() - 2, r.right() - 4, r.bottom() - 2
+            )
+            painter.restore()
+            return
         if index.data(KIND) == "divider":
             painter.setPen(QPen(pal.color(QPalette.ColorRole.Mid), 1))
             mid = r.center().y()

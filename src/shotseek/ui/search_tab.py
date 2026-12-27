@@ -345,8 +345,13 @@ class Sidebar(QScrollArea):
         self.setWidget(body)
 
     def set_collections(self, infos, ticked: list[str]) -> None:
-        for check in self.collection_checks.values():
-            check.deleteLater()
+        # remove every row (tick box, count and any "no collections" note), not just
+        # the tick boxes: leftover rows piled up as blank lines with only a count
+        while self.collections_box.count():
+            item = self.collections_box.takeAt(0)
+            if item.widget() is not None:
+                item.widget().setParent(None)
+                item.widget().deleteLater()
         self.collection_checks = {}
         for info in infos:
             check = QCheckBox(info.name)
@@ -512,6 +517,7 @@ class SearchTab(QWidget):
         self.last_request: SearchRequest | None = None
         self._was_busy: set[str] = set()
         self._keep_view = None  # (scroll position, selected shot) kept across Show more
+        self._collapsed: set[str] = set()  # folded collections in the grouped view
 
         # search bar row
         self.bar = SearchBar()
@@ -525,7 +531,7 @@ class SearchTab(QWidget):
         self.advanced_button.setCheckable(True)
         self.search_button = QPushButton("Search")
         self.search_button.setProperty("primary", True)
-        self.search_button.clicked.connect(self.run_search)
+        self.search_button.clicked.connect(lambda: self.run_search())
         top = QHBoxLayout()
         top.setContentsMargins(14, 12, 14, 6)
         top.setSpacing(10)
@@ -573,6 +579,7 @@ class SearchTab(QWidget):
         self.view.setModel(self.model)
         self.view.setItemDelegate(ResultDelegate(self.view, self.thumbs, self.view))
         self.view.selectionModel().currentChanged.connect(self._selected)
+        self.view.clicked.connect(self._row_clicked)
         self.view.doubleClicked.connect(
             lambda i: self.detail.hit and self.detail._open()
         )
@@ -594,8 +601,22 @@ class SearchTab(QWidget):
         header.setSpacing(6)
         header.addWidget(self.left_toggle)
         header.addWidget(self.summary, 1)
+        self.group_check = QCheckBox("Group by collection")
+        self.group_check.setToolTip(
+            "Show each collection's own best results in its own section (click a "
+            "section's name to fold it). Off: the best results of all collections together."
+        )
+        self.group_check.setChecked(prefs.group_by_collection)
+        self.group_check.toggled.connect(self._group_toggled)
+        header.addWidget(self.group_check)
         header.addWidget(self.right_toggle)
         center_layout.addLayout(header)
+        self.notice = QLabel()
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setWordWrap(True)
+        self.notice.setProperty("warning", True)
+        self.notice.hide()
+        center_layout.addWidget(self.notice)
         center_layout.addWidget(self.message)
         center_layout.addWidget(self.view, 1)
         self.more_button = QPushButton("Show more")
@@ -816,15 +837,10 @@ class SearchTab(QWidget):
             return  # a newer search replaced this one
         self._job = None
         self.last_outcome = outcome
-        fused = bool(outcome.fused_sets)
-        scores = [h.score for h in outcome.hits]
-        weaker = None if fused else searchtext.weaker_start(scores)
         keep = self._keep_view
         self._keep_view = None
-        notes = [
-            f"'{name}' wasn't searched: {reason}" for name, reason in outcome.skipped
-        ]
-        self.model.set_hits(outcome.hits, weaker, digits=4 if fused else 3, notes=notes)
+        self.last_request = request
+        notes = self._render(outcome)
         self.more_button.setVisible(
             bool(outcome.hits)
             and len(outcome.hits) >= request.top
@@ -883,6 +899,57 @@ class SearchTab(QWidget):
             self.status.emit("Search failed")
             if self.reporter is not None:
                 self.reporter.report(exc, details)
+
+    def _render(self, outcome) -> list[str]:
+        """Fill the grid: pooled (best first) or grouped by collection."""
+        fused = bool(outcome.fused_sets)
+        digits = 4 if fused else 3
+        scores = [h.score for h in outcome.hits]
+        notes = [
+            f"'{name}' wasn't searched: {reason}" for name, reason in outcome.skipped
+        ]
+        grouped = (
+            self.group_check.isChecked()
+            and len(outcome.groups) + len(outcome.skipped) > 1
+        )
+        if grouped:
+            line = None
+            if not fused and scores and searchtext.WEAKER_GAP is not None:
+                line = scores[0] - searchtext.WEAKER_GAP
+            groups = sorted(
+                outcome.groups.items(),
+                key=lambda kv: (-(kv[1][0].score if kv[1] else float("-inf")), kv[0]),
+            )
+            self.model.set_groups(
+                groups, line, outcome.skipped, self._collapsed, digits
+            )
+            self.notice.hide()
+        else:
+            weaker = None if fused else searchtext.weaker_start(scores)
+            self.model.set_hits(outcome.hits, weaker, digits=digits)
+            self.notice.setText(" · ".join(notes))
+            self.notice.setVisible(bool(notes) and bool(outcome.hits))
+        return notes
+
+    def _group_toggled(self, on: bool) -> None:
+        self.prefs.group_by_collection = on
+        if self.last_outcome is not None:
+            self._render(self.last_outcome)
+            first = next(
+                (i for i, r in enumerate(self.model.rows) if isinstance(r, Hit)), None
+            )
+            if first is not None:
+                self.view.setCurrentIndex(self.model.index(first, 0))
+
+    def _row_clicked(self, index) -> None:
+        if index.data(KIND) != "section":
+            return
+        section = index.data(HIT)
+        if section.note:
+            return
+        self._collapsed ^= {section.name}
+        if self.last_outcome is not None:
+            self._render(self.last_outcome)
 
     def _page_size(self) -> int:
         return self.advanced.top.value()
@@ -975,6 +1042,16 @@ class SearchTab(QWidget):
             f"{hit.clip_path}@{hit.shot_index}",
             searchtext.clip_label(hit.clip_path, hit.shot_index),
         )
+        self.run_search()
+
+    def search_like(self, collection: str, clip_path: str, shot: int) -> None:
+        """Find shots similar to one shot of a collection (from the Browse tab)."""
+        check = self.sidebar.collection_checks.get(collection)
+        if check is not None and not check.isChecked():
+            check.setChecked(True)
+        self.bar.edit.clear()
+        self.bar.clear_chips()
+        self.bar.set_like(f"{clip_path}@{shot}", searchtext.clip_label(clip_path, shot))
         self.run_search()
 
     def _pick_images(self) -> None:
