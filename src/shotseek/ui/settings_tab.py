@@ -409,6 +409,7 @@ class SettingsTab(QWidget):
             editor.saved = editor.value()
             written.append(key)
         self.mark_changed()
+        self.refresh_files()
         if written:
             where = f" Previous version: {backup}." if backup else ""
             self.saved_note.setText(
@@ -524,6 +525,7 @@ class SettingsTab(QWidget):
             config.CONFIG_FILE.name if path else "default",
         )
         self.refresh_models()
+        self.refresh_files()
         self.models_changed.emit()
         return True
 
@@ -564,8 +566,14 @@ class SettingsTab(QWidget):
             grid.addWidget(QLabel(label), row, 0)
             grid.addWidget(text, row, 1)
             grid.addWidget(button, row, 2)
-            self.file_buttons[label] = button
+            self.file_buttons[label] = (button, path)
         inner.addLayout(grid)
+
+    def refresh_files(self) -> None:
+        """Enable a Show button once its folder or file exists (e.g. the backups
+        folder, made by the first save)."""
+        for button, path in self.file_buttons.values():
+            button.setEnabled(path.exists())
 
     def shutdown(self, timeout_ms: int = 0) -> bool:
         return True

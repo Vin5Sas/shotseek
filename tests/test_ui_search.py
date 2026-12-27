@@ -675,3 +675,26 @@ def test_the_film_strip_shows_every_matching_shot_and_acts_like_the_grid(
     tab.one_check.setChecked(False)
     tab._show_hit(forest)
     assert not tab.detail.more_button.isVisibleTo(tab.detail)
+
+
+def test_a_closed_film_strip_ignores_later_thumbnails(tab, monkeypatch):
+    # closing deleted the strip but left it listening to the shared thumbnail cache,
+    # so the next thumbnail (e.g. after "Show 30 more") hit a deleted widget
+    import sys
+
+    errors = []
+    monkeypatch.setattr(sys, "excepthook", lambda *exc: errors.append(exc))
+    tab.one_check.setChecked(True)
+    search(tab, "forest")
+    forest = next(h for h in tab.model.hits() if h.clip_path == "forest.mp4")
+    tab.show_strip(forest)
+    tab._strip.close()
+    for _ in range(3):  # let Qt delete it
+        QCoreApplication.processEvents()
+        QCoreApplication.sendPostedEvents(None, 0)
+    tab.thumbs.loaded.emit("/some/thumb.jpg")
+    QCoreApplication.processEvents()
+    assert errors == [] and tab._strip is None
+    tab.show_strip(forest)  # and it opens again afterwards
+    assert tab._strip is not None
+    tab._strip.close()

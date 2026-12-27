@@ -201,3 +201,17 @@ def test_the_format_check_reads_only_the_header(tmp_path):
     too_long.write_bytes((10**6).to_bytes(8, "little") + b"{}")  # header past the end
     assert not embed.looks_like_safetensors(too_long)
     assert not embed.looks_like_safetensors(tmp_path / "missing.safetensors")
+
+
+def test_show_buttons_wake_up_when_their_folder_appears(tab, monkeypatch, tmp_path):
+    from shotseek import settings_file
+
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    button, _folder = tab.file_buttons["Settings backups"]
+    tab.file_buttons["Settings backups"] = (button, settings_file.backups_dir())
+    config.CONFIG_FILE.write_text("[search]\n", encoding="utf-8")  # a file to back up
+    tab.refresh_files()
+    assert not button.isEnabled()
+    tab.editors["compute.device"].set_value("cpu")
+    tab.save(ask=False)  # the first save makes the backups folder
+    assert button.isEnabled()

@@ -47,7 +47,10 @@ class FilmStrip(QDialog):
         self.view.doubleClicked.connect(lambda i: self._emit(self.opened, i))
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._menu)
-        thumbs.loaded.connect(lambda _: self.view.viewport().update())
+        # the thumbnail cache outlives this window: connect a method (Qt drops the
+        # connection when the window is deleted) and disconnect on close as well
+        self._thumbs = thumbs
+        thumbs.loaded.connect(self._thumb_loaded)
         note = QLabel(
             "Best first. Click: show it · double-click: open in player · "
             "right-click: more"
@@ -61,6 +64,16 @@ class FilmStrip(QDialog):
         self.view.setMinimumHeight(height)
         width = min(5, len(hits)) * (CELL.width() + 14) + 30
         self.resize(QSize(max(420, width), height + 60))
+
+    def _thumb_loaded(self, _path: str) -> None:
+        self.view.viewport().update()
+
+    def closeEvent(self, event) -> None:
+        try:
+            self._thumbs.loaded.disconnect(self._thumb_loaded)
+        except (RuntimeError, TypeError):
+            pass  # already gone
+        super().closeEvent(event)
 
     def hits(self) -> list:
         return self.model.hits()
