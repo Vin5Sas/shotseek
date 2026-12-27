@@ -204,6 +204,7 @@ class ReadReport:
     rejects: list[dict] = field(default_factory=list)  # {"line", "reason", "text"}
     ignored_fields: set[str] = field(default_factory=set)
     lines: int = 0
+    unknown_keys: list[str] = field(default_factory=list)  # well-formed, not ours
 
 
 def read_results(path: Path, known_keys: set[str]) -> ReadReport:
@@ -244,6 +245,7 @@ def read_results(path: Path, known_keys: set[str]) -> ReadReport:
                 continue
             if key not in known_keys:
                 reject("unknown key: not a keyframe of this collection (re-export?)")
+                report.unknown_keys.append(key)
                 continue
             if key in seen:
                 reject("duplicate key (first occurrence kept)")
@@ -267,8 +269,13 @@ def write_rejects(path: Path, rejects: list[dict]) -> Path | None:
     return out
 
 
-def write_jobs(out_dir: Path, jobs: list[dict]) -> None:
-    """Write jobs.jsonl, prompt.txt, schema.json and README.txt (each atomically)."""
+EXPORT_INFO = "export.json"  # which collection an export came from
+MAX_EXPORT_INFO_BYTES = 4096
+
+
+def write_jobs(out_dir: Path, jobs: list[dict], collection: str | None = None) -> None:
+    """Write jobs.jsonl, prompt.txt, schema.json and README.txt (each atomically),
+    and export.json saying which collection the keyframes are from."""
     out_dir.mkdir(parents=True, exist_ok=True)
     files = {
         "jobs.jsonl": "".join(json.dumps(j, ensure_ascii=False) + "\n" for j in jobs),
@@ -276,10 +283,35 @@ def write_jobs(out_dir: Path, jobs: list[dict]) -> None:
         "schema.json": json.dumps(SCHEMA, indent=2) + "\n",
         "README.txt": README,
     }
+    if collection is not None:
+        files[EXPORT_INFO] = (
+            json.dumps({"collection": collection, "keyframes": len(jobs)}, indent=2)
+            + "\n"
+        )
     for name, text in files.items():
         tmp = out_dir / (name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(out_dir / name)
+
+
+def export_collection(results: Path) -> str | None:
+    """The collection named in export.json beside a results file, if there is a
+    sensible one (read as data: small, JSON, a valid collection name)."""
+    from shotseek.library import NAME_RE
+
+    info = results.parent / EXPORT_INFO
+    try:
+        if not info.is_file() or info.stat().st_size > MAX_EXPORT_INFO_BYTES:
+            return None
+        name = json.loads(info.read_text(encoding="utf-8")).get("collection")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return name if isinstance(name, str) and NAME_RE.match(name) else None
+
+
+def clip_ids_of(keys: list[str]) -> set[str]:
+    """The clip ids at the start of job keys (clip_id/shot/k/frame)."""
+    return {k.split("/", 1)[0] for k in keys if "/" in k}
 
 
 # --- turning caption answers into tags, for evaluation and filtering ----------------------

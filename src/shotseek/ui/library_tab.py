@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shotseek import config, library, scan
+from shotseek import config, embed, library, scan
 from shotseek.ui.jobs import CliJob, JobRunner
 from shotseek.ui.workers import Workers
 
@@ -55,9 +56,30 @@ def suggested_name(folder: Path) -> str:
     return name or "clips"
 
 
-def sync_args(name: str, watch: int | None = None) -> list[str]:
+def sync_args(
+    name: str, watch: int | None = None, variant: str | None = None
+) -> list[str]:
+    """variant (e.g. "clip-l14+multicrop"): index with it too, or first, if new."""
     args = ["sync", "--collection", name]
+    if variant:
+        model, crop = embed.split_variant(variant)
+        args += ["--model", model, "--crop", crop]
     return [*args, "--watch", str(watch)] if watch else args
+
+
+def model_choices() -> list[tuple[str, str]]:
+    """(label, variant) for every model and crop, the default first."""
+    default = embed.variant_name(
+        config.MODEL or embed.DEFAULT_MODEL, config.CROP or embed.DEFAULT_CROP
+    )
+    out = []
+    for model in embed.MODELS:
+        for crop in embed.CROPS:
+            variant = embed.variant_name(model, crop)
+            label = f"{model} · {crop}" + ("  (default)" if variant == default else "")
+            out.append((label, variant))
+    out.sort(key=lambda t: t[1] != default)
+    return out
 
 
 def purge_args(name: str, really: bool) -> list[str]:
@@ -87,6 +109,9 @@ class LibraryTab(QWidget):
         self.collections.setObjectName("collections")
         self.collections.currentItemChanged.connect(lambda *_: self.show_collection())
         add = QPushButton("+ Add folder…")
+        add.setToolTip(
+            "Add a folder of clips as a new collection; nothing is copied or moved"
+        )
         add.clicked.connect(lambda: self.add_collection())
         self.remove_button = QPushButton("Remove")
         self.remove_button.setToolTip(
@@ -113,6 +138,9 @@ class LibraryTab(QWidget):
         self.title = QLabel("Folders")
         self.title.setProperty("title", True)
         self.filter = QLineEdit()
+        self.filter.setToolTip(
+            "Show only folders whose name contains this; then 'Leave out folders named this' can exclude them all"
+        )
         self.filter.setPlaceholderText("Find folders, e.g. proxies")
         self.filter.textChanged.connect(self._filter_tree)
         self.leave_out = QPushButton("Leave out folders named this")
@@ -121,14 +149,32 @@ class LibraryTab(QWidget):
         )
         self.leave_out.clicked.connect(lambda: self._named(True))
         self.keep_again = QPushButton("Keep them again")
+        self.keep_again.setToolTip(
+            "Remove the rule that leaves out folders with the name in the filter box"
+        )
         self.keep_again.clicked.connect(lambda: self._named(False))
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Folder", "Videos", "Note"])
+        for column, tip in enumerate(
+            (
+                (
+                    "Untick a folder to leave it out of this collection (adds a rule); "
+                    "tick it to bring it back"
+                ),
+                "Videos kept from this folder and the folders inside it",
+                "Why a folder is left out, or a problem reading it",
+            )
+        ):
+            self.tree.headerItem().setToolTip(column, tip)
         self.tree.setColumnWidth(0, 320)
         self.tree.itemChanged.connect(self._ticked)
         self.summary = _muted()
         self.summary.setWordWrap(True)
         self.register_button = QPushButton("Register its folder…")
+        self.register_button.setToolTip(
+            "Tell shotseek where this collection's clips are, so it can show its "
+            "folders, use rules and sync it"
+        )
         self.register_button.clicked.connect(self.register_folder)
         self.register_button.hide()
         self.problems = QLabel()
@@ -164,7 +210,11 @@ class LibraryTab(QWidget):
         )
         self.sync_button.clicked.connect(self.sync)
         self.watch = QCheckBox("Watch for changes every")
+        self.watch.setToolTip(
+            "Keep checking the folder and sync when clips are added, changed or removed, until you untick this or quit"
+        )
         self.watch_every = QSpinBox()
+        self.watch_every.setToolTip("How often to check for changes")
         self.watch_every.setRange(10, 3600)
         self.watch_every.setValue(60)
         self.watch_every.setSuffix(" s")
@@ -176,6 +226,23 @@ class LibraryTab(QWidget):
         )
         self.clean_button.clicked.connect(self.clean)
         self.models = _muted()
+        self.model_label = _muted()
+        self.model_choice = QComboBox()
+        for label, variant in model_choices():
+            self.model_choice.addItem(label, variant)
+        self.model_choice.setToolTip(
+            "Which CLIP model and crop to index with. B/32 is fast; L/14 is larger and "
+            "slower. multicrop shows the model the whole frame (the default)."
+        )
+        self.model_choice.currentIndexChanged.connect(lambda _i: self._model_changed())
+        self.add_model_button = QPushButton("Add this model")
+        self.add_model_button.setToolTip(
+            "Index this collection with the chosen model as well (its keyframes are "
+            "reused; only the embeddings are computed). Later syncs keep every model."
+        )
+        self.add_model_button.clicked.connect(lambda: self.add_model())
+        self.model_note = _muted()
+        self.model_note.setWordWrap(True)
         right_body = QWidget()
         right_body.setObjectName("detail")
         rv = QVBoxLayout(right_body)
@@ -199,7 +266,16 @@ class LibraryTab(QWidget):
                     self.clean_button,
                 ],
             ),
-            ("MODELS IN THIS COLLECTION", [self.models]),
+            (
+                "MODELS IN THIS COLLECTION",
+                [
+                    self.models,
+                    self.model_label,
+                    self.model_choice,
+                    self.add_model_button,
+                    self.model_note,
+                ],
+            ),
         ):
             card = QFrame()
             card.setObjectName("card")
@@ -415,8 +491,14 @@ class LibraryTab(QWidget):
         self.models.setText(
             "\n".join(info.models)
             if info and info.models
-            else "Not indexed yet: press Sync now."
+            else "Not indexed yet: Sync now indexes it with the model below."
         )
+        self.model_label.setText(
+            "Add another model:"
+            if info and info.models
+            else "Model for the first index:"
+        )
+        self._model_changed()
         self.title.setText(
             f"Folders in '{name}'" if name else "Add a folder of clips to start"
         )
@@ -593,10 +675,56 @@ class LibraryTab(QWidget):
         self.reload()
         self.changed.emit()
 
+    def _has_models(self) -> tuple[str, ...]:
+        info = self._info(self.current())
+        return tuple(info.models) if info else ()
+
+    def _model_changed(self) -> None:
+        name = self.current()
+        variant = self.model_choice.currentData()
+        has = self._has_models()
+        status = (
+            embed.weights_status(embed.split_variant(variant)[0]) if variant else None
+        )
+        self.add_model_button.setVisible(bool(has))
+        self.add_model_button.setEnabled(
+            bool(name and variant and variant not in has and not self._job_for(name))
+        )
+        if variant in has:
+            self.model_note.setText("Already indexed with this one.")
+        elif status is not None and status.path is None:
+            self.model_note.setText(
+                "Its weights file isn't on this computer, so it can't be used yet. "
+                "Settings → Models shows how to get it or where to point shotseek."
+            )
+        else:
+            self.model_note.setText("")
+
+    def _weights_ready(self, variant: str) -> bool:
+        """True if the model's weights are on disk; otherwise say how to get them."""
+        status = embed.weights_status(embed.split_variant(variant)[0])
+        if status.path is not None:
+            return True
+        QMessageBox.warning(self, "Model weights not found", status.problem)
+        return False
+
     def sync(self) -> None:
         name = self.current()
-        if name and not self._job_for(name):
-            self.run_job(f"Sync '{name}'", sync_args(name))
+        if not name or self._job_for(name):
+            return
+        variant = None if self._has_models() else self.model_choice.currentData()
+        if variant and not self._weights_ready(variant):
+            return
+        self.run_job(f"Sync '{name}'", sync_args(name, variant=variant))
+
+    def add_model(self) -> None:
+        name = self.current()
+        variant = self.model_choice.currentData()
+        if not name or not variant or variant in self._has_models():
+            return
+        if self._job_for(name) or not self._weights_ready(variant):
+            return
+        self.run_job(f"Add {variant} to '{name}'", sync_args(name, variant=variant))
 
     def clean(self) -> None:
         def after_preview(dialog):

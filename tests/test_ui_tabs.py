@@ -556,3 +556,106 @@ def test_pressing_drop_always_asks_first(qapp, tmp_path, monkeypatch):
     tab.drop_button.click()
     assert asked and started == []  # asked, and "No" dropped nothing
     tab.deleteLater()
+
+
+# --- choosing models -------------------------------------------------------------------------
+
+
+def _weights(found: bool):
+    from shotseek import embed
+
+    return lambda name: embed.WeightsStatus(
+        Path("/m.safetensors") if found else None,
+        "Hugging Face cache" if found else "",
+        "" if found else "no local weights for x.\n    hf download x",
+    )
+
+
+def test_a_new_collection_is_first_indexed_with_the_chosen_model(lib_tab, monkeypatch):
+    from shotseek import embed
+
+    monkeypatch.setattr(embed, "weights_status", _weights(True))
+    started = []
+    monkeypatch.setattr(
+        lib_tab, "run_job", lambda t, args, *a, **k: started.append(args)
+    )
+    lib_tab.model_choice.setCurrentIndex(
+        lib_tab.model_choice.findData(embed.variant_name("clip-l14", "center"))
+    )
+    assert "first index" in lib_tab.model_label.text()
+    assert not lib_tab.add_model_button.isVisible()
+    lib_tab.sync_button.click()
+    assert started == [
+        ["sync", "--collection", "show", "--model", "clip-l14", "--crop", "center"]
+    ]
+
+
+def test_an_indexed_collection_can_add_a_model(qapp, tmp_path, monkeypatch):
+    from shotseek import embed
+
+    build_library(tmp_path, monkeypatch)
+    monkeypatch.setattr(embed, "weights_status", _weights(True))
+    folder = tmp_path / "raw_clips"
+    folder.mkdir()
+    library.add("raw", folder)
+    tab = LibraryTab(Service())
+    tab.show()
+    started = []
+    monkeypatch.setattr(tab, "run_job", lambda t, args, *a, **k: started.append(args))
+    has = tab._has_models()
+    assert has and "Add another model" in tab.model_label.text()
+    tab.model_choice.setCurrentIndex(tab.model_choice.findData(has[0]))
+    assert not tab.add_model_button.isEnabled()  # already there
+    tab.model_choice.setCurrentIndex(
+        tab.model_choice.findData(embed.variant_name("clip-l14", "multicrop"))
+    )
+    assert tab.add_model_button.isEnabled()
+    tab.add_model_button.click()
+    tab.sync_button.click()  # a plain sync of an indexed collection: no --model
+    assert started == [
+        ["sync", "--collection", "raw", "--model", "clip-l14", "--crop", "multicrop"],
+        ["sync", "--collection", "raw"],
+    ]
+    assert tab.shutdown(5000)
+    tab.deleteLater()
+
+
+def test_missing_weights_explain_instead_of_starting(lib_tab, monkeypatch):
+    from shotseek import embed
+
+    monkeypatch.setattr(embed, "weights_status", _weights(False))
+    shown, started = [], []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    monkeypatch.setattr(lib_tab, "run_job", lambda *a, **k: started.append(a))
+    lib_tab._model_changed()
+    assert "isn't on this computer" in lib_tab.model_note.text()
+    lib_tab.sync_button.click()
+    assert started == [] and "hf download" in shown[-1]
+
+
+def test_choosing_a_results_file_selects_the_collection_it_came_from(
+    qapp, tmp_path, monkeypatch
+):
+    import json as _json
+
+    build_library(tmp_path, monkeypatch)
+    tab = CaptionsTab(Service())
+    tab.collection.setCurrentText("stock")
+    folder = tmp_path / "export"
+    folder.mkdir()
+    (folder / "export.json").write_text(_json.dumps({"collection": "raw"}))
+    tab.use_results(folder / "results.jsonl")
+    assert (
+        tab.collection.currentText() == "raw"
+        and "Switched to 'raw'" in tab.source_note.text()
+    )
+    (folder / "export.json").write_text(_json.dumps({"collection": "gone"}))
+    tab.use_results(folder / "results.jsonl")
+    assert (
+        tab.collection.currentText() == "raw"
+        and "isn't one of" in tab.source_note.text()
+    )
+    (folder / "export.json").unlink()  # older exports have none: nothing changes
+    tab.use_results(folder / "results.jsonl")
+    assert tab.source_note.text() == ""
+    tab.deleteLater()

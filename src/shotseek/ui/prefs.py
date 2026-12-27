@@ -39,6 +39,7 @@ class Prefs:
     top: int = 30  # results per search in the app
     thumb_budget_mb: int = 128  # memory for decoded thumbnails
     group_by_collection: bool = False  # Search: one section per collection
+    one_per_clip: bool = False  # Search: show each clip's best shot only
 
     @classmethod
     def load(cls) -> "Prefs":
@@ -81,6 +82,8 @@ class Prefs:
         )
         if isinstance(data.get("group_by_collection"), bool):
             prefs.group_by_collection = data["group_by_collection"]
+        if isinstance(data.get("one_per_clip"), bool):
+            prefs.one_per_clip = data["one_per_clip"]
         limit = data.get("history_limit")
         if (
             isinstance(limit, int)
@@ -102,6 +105,7 @@ class Prefs:
             "top": self.top,
             "thumb_budget_mb": self.thumb_budget_mb,
             "group_by_collection": self.group_by_collection,
+            "one_per_clip": self.one_per_clip,
         }
         file = path()
         file.parent.mkdir(parents=True, exist_ok=True)

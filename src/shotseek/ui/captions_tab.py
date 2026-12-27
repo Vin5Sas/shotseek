@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shotseek import captions
 from shotseek.ui.jobs import JobRunner
 
 
@@ -83,10 +84,20 @@ class CaptionsTab(QWidget):
             lambda job, code: (self.reload_sets(), self.changed.emit())
         )
         self.collection = QComboBox()
+        self.collection.setToolTip("Which collection's keyframes and captions")
         self.collection.setMinimumWidth(160)
         self.collection.currentIndexChanged.connect(self.reload_sets)
         self.sets = QTableWidget(0, 4)
         self.sets.setHorizontalHeaderLabels(["Name", "Keyframes", "Imported", "Note"])
+        for column, tip in enumerate(
+            (
+                "The caption set's name (e.g. the model that wrote it)",
+                "How many keyframes have a caption in this set",
+                "When the set was last imported",
+                "The note given at import",
+            )
+        ):
+            self.sets.horizontalHeaderItem(column).setToolTip(tip)
         self.sets.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
@@ -95,20 +106,36 @@ class CaptionsTab(QWidget):
         self.sets.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.sets.setMaximumHeight(200)
         self.drop_button = QPushButton("Drop selected set…")
+        self.drop_button.setToolTip(
+            "Delete the selected caption set from the index (asks first). Keyframes and clips stay."
+        )
         self.drop_button.clicked.connect(lambda: self.drop())
 
         # export
         self.export_folder = QLineEdit()
+        self.export_folder.setToolTip(
+            "Folder for the exported keyframe list and instructions"
+        )
         self.export_folder.setPlaceholderText(
             "Folder to write the keyframes and prompt into"
         )
         choose_out = QPushButton("Choose…")
+        choose_out.setToolTip(
+            "Pick the folder to write the keyframes and instructions to"
+        )
         choose_out.clicked.connect(lambda: self._choose_folder(self.export_folder))
         self.missing_only = QCheckBox("Only keyframes without a caption in")
+        self.missing_only.setToolTip(
+            "Export only the keyframes that the chosen set has no caption for, e.g. to redo rejected ones"
+        )
         self.missing_set = QComboBox()
+        self.missing_set.setToolTip("The caption set to compare against")
         self.missing_set.setEnabled(False)
         self.missing_only.toggled.connect(self.missing_set.setEnabled)
         self.export_button = QPushButton("Export keyframes")
+        self.export_button.setToolTip(
+            "Write jobs.jsonl, the prompt, the schema and a README to the folder (copies nothing else)"
+        )
         self.export_button.clicked.connect(self.export)
         export_box = self._card(
             "1 · EXPORT KEYFRAMES",
@@ -122,14 +149,27 @@ class CaptionsTab(QWidget):
 
         # import
         self.results_file = QLineEdit()
+        self.results_file.setToolTip(
+            "Results file (JSON Lines) from your captioning tool; read as text only"
+        )
         self.results_file.setPlaceholderText(
             "Results file (JSON Lines) from your captioning tool"
         )
         choose_in = QPushButton("Choose…")
+        choose_in.setToolTip("Pick the results file your captioning tool wrote")
         choose_in.clicked.connect(self._choose_results)
+        self.source_note = QLabel()
+        self.source_note.setProperty("muted", True)
+        self.source_note.setWordWrap(True)
         self.set_name = QLineEdit()
+        self.set_name.setToolTip(
+            "A name for this caption set, e.g. the model: qwen3.5-4b"
+        )
         self.set_name.setPlaceholderText("Name for this caption set, e.g. qwen3.5-4b")
         self.note = QLineEdit()
+        self.note.setToolTip(
+            "Optional: model, settings, anything you want to remember about this set"
+        )
         self.note.setPlaceholderText("Optional note, e.g. model and settings")
         self.check_button = QPushButton("Check only")
         self.check_button.setToolTip(
@@ -137,6 +177,9 @@ class CaptionsTab(QWidget):
         )
         self.check_button.clicked.connect(lambda: self.import_results(check_only=True))
         self.import_button = QPushButton("Import")
+        self.import_button.setToolTip(
+            "Store the valid captions under this name (a set with the same name is updated)"
+        )
         self.import_button.setProperty("primary", True)
         self.import_button.clicked.connect(
             lambda: self.import_results(check_only=False)
@@ -146,6 +189,7 @@ class CaptionsTab(QWidget):
             "Read as plain text only; nothing in the file is ever run. Rejected lines are listed with the reason.",
             [
                 self._line(self.results_file, choose_in),
+                self.source_note,
                 self.set_name,
                 self.note,
                 self._line(self.check_button, self.import_button),
@@ -236,9 +280,27 @@ class CaptionsTab(QWidget):
             self, "Results file", "", "JSON Lines (*.jsonl *.json);;All files (*)"
         )
         if name:
-            self.results_file.setText(name)
-            if not self.set_name.text():
-                self.set_name.setText(Path(name).stem)
+            self.use_results(Path(name))
+
+    def use_results(self, path: Path) -> None:
+        """Take a results file; if its export folder says which collection the
+        keyframes came from, select that collection (and say so)."""
+        self.results_file.setText(str(path))
+        if not self.set_name.text():
+            self.set_name.setText(path.stem)
+        source = captions.export_collection(path)
+        self.source_note.setText("")
+        if source is None:
+            return
+        if self.collection.findText(source) < 0:
+            self.source_note.setText(
+                f"Exported from '{source}', which isn't one of your collections now."
+            )
+        elif source != self.collection.currentText():
+            self.collection.setCurrentText(source)
+            self.source_note.setText(
+                f"Switched to '{source}': these keyframes were exported from it."
+            )
 
     def export(self) -> None:
         name, folder = self.collection.currentText(), self.export_folder.text().strip()

@@ -7,6 +7,7 @@ import os
 import platform
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1466,14 +1467,49 @@ def captions_export(
         if r["id"] not in skip
     ]
     folder = out or config.DATA_DIR / "caption_jobs" / collection
-    captions.write_jobs(folder, jobs)
+    captions.write_jobs(folder, jobs, collection)
     what = f"{len(jobs)} keyframes" + (
         f" without a '{name}' caption" if missing_only else ""
     )
     typer.echo(f"wrote {what} to {folder}")
     typer.echo(
-        "  jobs.jsonl, prompt.txt, schema.json, README.txt (read README.txt first)"
+        "  jobs.jsonl, prompt.txt, schema.json, README.txt (read README.txt first),\n"
+        f"  export.json (notes that these are from '{collection}')"
     )
+
+
+def _collections_with_clips(clip_ids: set[str], skip: str) -> list[str]:
+    """Indexed collections holding any of these clips, most matches first.
+
+    Opened read-only and immutable: nothing is created, locked or upgraded beside
+    another collection's index.
+    """
+    if not clip_ids:
+        return []
+    wanted = sorted(clip_ids)[:500]
+    found = []
+    for db in sorted(config.INDEX_DIR.glob(f"*/{store.DB_NAME}")):
+        name = db.parent.name
+        if name == skip:
+            continue
+        try:
+            # immutable: no lock or -shm/-wal files are made beside it; at worst a
+            # clip added this very moment is missed, and this is only a hint
+            conn = sqlite3.connect(
+                f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True
+            )
+            try:
+                marks = ",".join("?" * len(wanted))
+                (n,) = conn.execute(
+                    f"SELECT COUNT(*) FROM clips WHERE clip_id IN ({marks})", wanted
+                ).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+        if n:
+            found.append((n, name))
+    return [name for _, name in sorted(found, key=lambda t: (-t[0], t[1]))]
 
 
 @captions_app.command(name="import")
@@ -1528,6 +1564,16 @@ def captions_import(
         typer.echo(
             f"  ignored extra fields: {', '.join(sorted(report.ignored_fields))}"
         )
+    if not report.accepted and report.unknown_keys:
+        owners = _collections_with_clips(
+            captions.clip_ids_of(report.unknown_keys), skip=collection
+        )
+        if owners:
+            best = owners[0]
+            typer.echo(
+                f"  these keyframes belong to '{best}', not '{collection}': "
+                f"try --collection {best}"
+            )
     if rejects_file:
         typer.echo(f"  rejected lines and reasons: {rejects_file}")
         for r in report.rejects[:5]:
@@ -1940,8 +1986,12 @@ def _sync_names(collections: list[str] | None, all_collections: bool) -> list[st
     return [library.resolve(c) for c in dict.fromkeys(collections or [None])]
 
 
-def _sync_one(name: str) -> bool:
-    """Ingest then index one collection, keeping every model it is indexed with."""
+def _sync_one(name: str, add: str | None = None) -> bool:
+    """Ingest then index one collection, keeping every model it is indexed with.
+
+    add: a model variant (e.g. "clip-l14+multicrop") to index with as well, if the
+    collection doesn't have it yet; for a first index, the one to use.
+    """
     out_dir = config.INGEST_DIR / name
     if name not in library.load() and name != config.RAW_DIR.name:
         log.error(
@@ -1955,12 +2005,15 @@ def _sync_one(name: str) -> bool:
         with _locked(name):
             ingest_cmd(collection=name, **_load_ingest_options(out_dir))
             db = config.INDEX_DIR / name / store.DB_NAME
-            variants = []
+            variants, compact = [], {}
             if db.is_file():
                 conn, index_dir = _open_db(name)
                 variants = store.indexed_models(conn)
                 compact = {v: any(index_dir.glob(f"{v}.g*.f16.npy")) for v in variants}
                 conn.close()
+            if add is not None and add not in variants:
+                variants = [*variants, add]
+                compact[add] = False
             if not variants:  # first time: the default model
                 model = config.MODEL or embed.DEFAULT_MODEL
                 variants = [
@@ -2018,6 +2071,18 @@ def sync_cmd(
             help="Keep running: check for changed files every this many seconds.",
         ),
     ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            help="Also index with this model, adding it if a collection doesn't have "
+            f"it yet (for a first index: the model to use). {', '.join(embed.MODELS)}.",
+        ),
+    ] = None,
+    crop: Annotated[
+        str | None,
+        typer.Option("--crop", help=f"With --model: {', '.join(embed.CROPS)}."),
+    ] = None,
 ) -> None:
     """Bring collections up to date: ingest new or changed clips, then index them."""
     try:
@@ -2025,7 +2090,21 @@ def sync_cmd(
     except library.LibraryError as exc:
         log.error("%s", exc)
         raise typer.Exit(code=1) from None
-    failed = [n for n in names if not _sync_one(n)]
+    add = None
+    if model is not None or crop is not None:
+        model = model or config.MODEL or embed.DEFAULT_MODEL
+        crop = crop or config.CROP or embed.DEFAULT_CROP
+        if model not in embed.MODELS or crop not in embed.CROPS:
+            log.error(
+                "unknown model or crop: %s, %s (models: %s; crops: %s)",
+                model,
+                crop,
+                ", ".join(embed.MODELS),
+                ", ".join(embed.CROPS),
+            )
+            raise typer.Exit(code=2)
+        add = embed.variant_name(model, crop)
+    failed = [n for n in names if not _sync_one(n, add)]
     if watch is None:
         if failed:
             log.error("not up to date: %s", ", ".join(failed))
@@ -2045,7 +2124,7 @@ def sync_cmd(
                 now = _signature(name)
                 if now != seen[name]:
                     typer.echo(f"\n[{time.strftime('%H:%M:%S')}] changes in '{name}'")
-                    _sync_one(name)
+                    _sync_one(name, add)
                     seen[name] = _signature(name)
     except KeyboardInterrupt:
         typer.echo("\nstopped watching")

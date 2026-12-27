@@ -45,6 +45,40 @@ def test_manual_folder_is_found(hf_home):
     assert embed.find_weights(spec) == weights
 
 
+def test_a_models_path_in_settings_comes_first(hf_home, tmp_path, monkeypatch):
+    spec = embed.get_spec("clip-b32")
+    spec.manual_dir.mkdir(parents=True)
+    (spec.manual_dir / spec.files[0]).write_bytes(b"x")  # also present: not used
+    shared = tmp_path / "shared models" / "b32.safetensors"
+    shared.parent.mkdir()
+    shared.write_bytes(b"x")
+    monkeypatch.setitem(config.MODEL_WEIGHTS, "clip-b32", shared)
+    monkeypatch.setitem(config.SOURCES, "models.clip-b32", (shared, "shotseek.toml"))
+    assert embed.find_weights(spec) == shared
+    status = embed.weights_status("clip-b32")
+    assert (status.path, status.found_in) == (shared, "shotseek.toml")
+    # set but missing: an error that says where it was set, not a silent fallback
+    shared.unlink()
+    with pytest.raises(embed.EmbedError, match="set in shotseek.toml isn't there"):
+        embed.find_weights(spec)
+    assert embed.weights_status("clip-b32").path is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+def test_a_symlink_in_the_manual_folder_works(hf_home, tmp_path):
+    spec = embed.get_spec("clip-b32")
+    real = tmp_path / "elsewhere.safetensors"
+    real.write_bytes(b"x")
+    spec.manual_dir.mkdir(parents=True)
+    (spec.manual_dir / spec.files[0]).symlink_to(real)
+    assert embed.weights_status("clip-b32").found_in == "manual folder"
+
+
+def test_weights_status_when_nothing_is_there(hf_home):
+    status = embed.weights_status("clip-l14")
+    assert status.path is None and "hf download" in status.problem
+
+
 def test_only_safetensors_are_accepted(hf_home, tmp_path):
     pickled = tmp_path / "model.bin"
     pickled.write_bytes(b"x")

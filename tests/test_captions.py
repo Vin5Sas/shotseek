@@ -341,3 +341,43 @@ def test_fuse_by_hand():
     assert fused["z"] == pytest.approx(1 / 63 + 1 / 61)  # 3rd and 1st
     assert fused["y"] == pytest.approx(1 / 62)  # only one list
     assert [k for k, _ in captions.fuse(clip, caps)] == ["x", "z", "y"]
+
+
+def test_an_export_says_which_collection_it_is_from(project):
+    out = project / "jobs"
+    assert runner.invoke(app, ["captions", "export", str(out)]).exit_code == 0
+    assert captions.export_collection(out / "results.jsonl") == "raw"
+    # read as data: junk or an odd name is ignored, never trusted
+    (out / captions.EXPORT_INFO).write_text('{"collection": "../../etc"}')
+    assert captions.export_collection(out / "results.jsonl") is None
+    (out / captions.EXPORT_INFO).write_text("not json")
+    assert captions.export_collection(out / "results.jsonl") is None
+
+
+def test_importing_into_the_wrong_collection_names_the_right_one(project):
+    write_ingest_tables(config.INGEST_DIR / "stock", {"city": [1]})
+    assert runner.invoke(app, ["captions", "export", str(project / "a")]).exit_code == 0
+    runner.invoke(app, ["index", "--collection", "stock"])  # an index of its own
+    runner.invoke(
+        app, ["captions", "export", str(project / "b"), "--collection", "stock"]
+    )
+    results = _results(project / "r.jsonl", _jobs(project / "a"))  # raw's keyframes
+    raw_index = config.INDEX_DIR / "raw"
+    before = {p.name: p.stat().st_mtime_ns for p in raw_index.iterdir()}
+    res = runner.invoke(
+        app,
+        [
+            "captions",
+            "import",
+            str(results),
+            "--name",
+            "q",
+            "--collection",
+            "stock",
+            "--dry-run",
+        ],
+    )
+    assert "0 valid" in res.output
+    assert "belong to 'raw', not 'stock': try --collection raw" in res.output
+    # raw's index was only read: no file added or changed
+    assert {p.name: p.stat().st_mtime_ns for p in raw_index.iterdir()} == before

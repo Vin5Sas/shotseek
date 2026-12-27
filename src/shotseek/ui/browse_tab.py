@@ -73,8 +73,16 @@ HEADER_TIPS = {
     "Disagree on": "Tag groups where the captions' tags and CLIP's tags differ "
     "(e.g. content: the caption saw a person, CLIP didn't). Empty when they agree, "
     "or when there are no captions to compare.",
-    "Tags (captions)": "Tags read from the selected caption set",
-    "Tags (CLIP)": "Tags CLIP chose from the tag vocabulary, for the selected model",
+    "Tags (captions)": "Tags taken from the selected caption set: the vision model's "
+    "time, location and shot size answers, plus content words from its caption. "
+    "Not hand labels (those live in your manifest, for evaluation).",
+    "Tags (CLIP)": "Tags CLIP chose from the tag vocabulary for the selected model. "
+    "Time and location need 60% confidence, otherwise no tag (can't tell).",
+    "": "The shot's keyframe",
+    "Clip · shot": "The clip's file name and the shot number within it. "
+    "Double-click a row to find similar shots.",
+    "Time": "Where the shot starts and ends in the clip (hours:minutes:seconds:frames)",
+    "Caption": "The first keyframe's caption from the selected caption set",
 }
 
 
@@ -270,8 +278,11 @@ class BrowseTab(QWidget):
         self.thumbs = ThumbCache(self.thumb_workers, thumb_budget_bytes, self)
         self._serial = 0
         self.collection = QComboBox()
+        self.collection.setToolTip("Which collection to list")
         self.caption_set = QComboBox()
+        self.caption_set.setToolTip("Which caption set's captions and tags to show")
         self.variant = QComboBox()
+        self.variant.setToolTip("Which model's CLIP tags to show")
         for combo, tip in (
             (self.collection, "Collection to browse"),
             (self.caption_set, "Caption set whose tags and captions are shown"),
@@ -283,8 +294,14 @@ class BrowseTab(QWidget):
         self.caption_set.currentIndexChanged.connect(self.load)
         self.variant.currentIndexChanged.connect(self.load)
         self.filter = QLineEdit()
+        self.filter.setToolTip(
+            "Show only rows containing these words; tag:night shows rows with that tag (from either source)"
+        )
         self.filter.setPlaceholderText("Filter: words, or tag:night")
         self.export_button = QPushButton("Export CSV…")
+        self.export_button.setToolTip(
+            "Save the rows you can see (after filtering) as a CSV file in a folder you choose; it never overwrites"
+        )
         self.export_button.clicked.connect(lambda: self.export_csv())
         self.model = BrowseModel(self)
         self.proxy = BrowseFilter(self)

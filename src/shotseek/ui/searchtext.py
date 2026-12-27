@@ -80,6 +80,21 @@ def path_text(hit) -> str:
     )
 
 
+def one_per_clip(hits: list) -> tuple[list, dict]:
+    """Each clip's best shot only (hits are best first), and how many more shots of
+    that clip were found: {(collection, clip_id): count}. Display only: the order and
+    the scores of the shots kept don't change."""
+    kept, more = [], {}
+    for hit in hits:
+        key = (hit.collection, hit.clip_id)
+        if key in more:
+            more[key] += 1
+        else:
+            more[key] = 0
+            kept.append(hit)
+    return kept, {k: n for k, n in more.items() if n}
+
+
 def clip_label(path: str, shot: int) -> str:
     """'clip.mp4 · s3', the caption under a thumbnail."""
     return f"{Path(path).name} · s{shot}"

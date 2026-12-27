@@ -139,6 +139,42 @@ def test_sync_keeps_every_indexed_variant(tmp_path, monkeypatch):
     assert [(k["model"], k["crop"]) for k in seen] == [("clip-l14", "center")]
 
 
+def test_sync_model_chooses_the_first_index(calls):
+    result = runner.invoke(app, ["sync", "--model", "clip-l14", "--crop", "center"])
+    assert result.exit_code == 0, result.output
+    index = [kw for kind, kw in calls if kind == "index"]
+    assert [(k["model"], k["crop"]) for k in index] == [("clip-l14", "center")]
+
+
+def test_sync_model_adds_a_model_and_keeps_the_others(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "INGEST_DIR", tmp_path / "ingest")
+    monkeypatch.setattr(config, "INDEX_DIR", tmp_path / "index")
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(embed, "load_embedder", FakeEmbedder)
+    write_ingest_tables(tmp_path / "ingest" / "raw", {"a": [1]})
+    runner.invoke(app, ["index", "--model", "clip-b32", "--crop", "center"])
+    seen = []
+    monkeypatch.setattr(cli, "ingest_cmd", lambda **kw: None)
+    real_index = cli.index_cmd
+    monkeypatch.setattr(
+        cli, "index_cmd", lambda **kw: (seen.append(kw), real_index(**kw))
+    )
+    args = ["sync", "--model", "clip-l14"]  # crop: the default (multicrop)
+    assert runner.invoke(app, args).exit_code == 0
+    assert [(k["model"], k["crop"]) for k in seen] == [
+        ("clip-b32", "center"),
+        ("clip-l14", embed.DEFAULT_CROP),
+    ]
+    seen.clear()  # asking again for one it now has adds nothing
+    assert runner.invoke(app, args).exit_code == 0
+    assert len(seen) == 2
+
+
+def test_sync_refuses_an_unknown_model(calls):
+    result = runner.invoke(app, ["sync", "--model", "clip-xyz"])
+    assert result.exit_code == 2 and calls == []
+
+
 def test_signature_notices_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "RAW_DIR", tmp_path / "raw")
     (tmp_path / "raw").mkdir()

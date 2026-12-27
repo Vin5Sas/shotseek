@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -89,6 +89,7 @@ class HistoryPopup(QFrame):
         title = _muted("RECENT SEARCHES")
         title.setProperty("heading", True)
         self.clear_button = QPushButton("Clear all")
+        self.clear_button.setToolTip("Forget all recent searches")
         self.clear_button.setProperty("link", True)
         self.clear_button.clicked.connect(self._clear)
         head.addWidget(title)
@@ -168,11 +169,16 @@ class SearchBar(QFrame):
         icon.setProperty("muted", True)
         layout.addWidget(icon)
         self.edit = QLineEdit()
+        self.edit.setToolTip(
+            "Describe the shot. Leave things out with -smoke or not: smoke; keep phrases together with quotes. Drop images here to search by example."
+        )
         self.edit.setObjectName("query")
         self.edit.setPlaceholderText(
             "Describe the shot, e.g. a bonfire at night -smoke"
         )
         self.edit.setClearButtonEnabled(True)
+        for action in self.edit.findChildren(QAction):  # the built-in × button
+            action.setToolTip("Clear the search box")
         self.edit.textEdited.connect(self._edited)
         self.edit.returnPressed.connect(self._submit)
         self.edit.installEventFilter(self)
@@ -418,6 +424,9 @@ class Advanced(QFrame):
         super().__init__(parent)
         self.setObjectName("advanced")
         self.model = QComboBox()
+        self.model.setToolTip(
+            "Which model and crop to search with. Automatic: what the first ticked collection is indexed with. Collections without it are skipped, with a note."
+        )
         self.model.setMinimumWidth(200)
         self.top = QSpinBox()
         self.top.setRange(5, 500)
@@ -427,11 +436,21 @@ class Advanced(QFrame):
         self.weight.setSingleStep(0.1)
         self.weight.setValue(query.DEFAULT_NEGATIVE_WEIGHT)
         self.templates = QCheckBox("Use prompt templates for short queries")
+        self.templates.setToolTip(
+            "Short queries like 'forest' are also tried as 'a photo of a forest' and similar phrasings, then averaged. On by default."
+        )
         self.templates.setChecked(True)
         self.merge = QCheckBox(
             "Merge caption keywords (opt-in; it didn't beat plain CLIP)"
         )
+        self.merge.setToolTip(
+            "Also match the query against caption keywords. Off by default: in the "
+            "tests it didn't beat plain CLIP."
+        )
         self.caption_set = QComboBox()
+        self.caption_set.setToolTip(
+            "Which caption set's keywords to merge in, when merging is on"
+        )
         self.caption_set.setEnabled(False)
         self.merge.toggled.connect(self.caption_set.setEnabled)
         self.caption_set.setMinimumWidth(160)
@@ -528,8 +547,14 @@ class SearchTab(QWidget):
         )
         self.image_button.clicked.connect(self._pick_images)
         self.advanced_button = QPushButton("Advanced")
+        self.advanced_button.setToolTip(
+            "Model, number of results, how strongly 'not:' words count, and other options"
+        )
         self.advanced_button.setCheckable(True)
         self.search_button = QPushButton("Search")
+        self.search_button.setToolTip(
+            "Search the ticked collections (Enter does the same)"
+        )
         self.search_button.setProperty("primary", True)
         self.search_button.clicked.connect(lambda: self.run_search())
         top = QHBoxLayout()
@@ -563,6 +588,9 @@ class SearchTab(QWidget):
         self.banner_text.setTextFormat(Qt.TextFormat.PlainText)
         self.banner_text.setWordWrap(True)
         self.refresh_button = QPushButton("Refresh results")
+        self.refresh_button.setToolTip(
+            "Run the last search again, e.g. after a sync added clips"
+        )
         self.refresh_button.setProperty("link", True)
         self.refresh_button.clicked.connect(self.refresh)
         banner_line.addWidget(self.banner_text, 1)
@@ -608,6 +636,14 @@ class SearchTab(QWidget):
         )
         self.group_check.setChecked(prefs.group_by_collection)
         self.group_check.toggled.connect(self._group_toggled)
+        self.one_check = QCheckBox("One result per clip")
+        self.one_check.setToolTip(
+            "Show only each clip's best-matching shot; '+2' on it means two more shots "
+            "of that clip matched. Display only: scores and order don't change."
+        )
+        self.one_check.setChecked(prefs.one_per_clip)
+        self.one_check.toggled.connect(self._one_toggled)
+        header.addWidget(self.one_check)
         header.addWidget(self.group_check)
         header.addWidget(self.right_toggle)
         center_layout.addLayout(header)
@@ -904,20 +940,28 @@ class SearchTab(QWidget):
         """Fill the grid: pooled (best first) or grouped by collection."""
         fused = bool(outcome.fused_sets)
         digits = 4 if fused else 3
-        scores = [h.score for h in outcome.hits]
+        hits, groups_in = outcome.hits, outcome.groups
+        more: dict = {}
+        if self.one_check.isChecked():
+            hits, more = searchtext.one_per_clip(hits)
+            groups_in = {}
+            for name, group in outcome.groups.items():
+                groups_in[name], extra = searchtext.one_per_clip(group)
+                more.update(extra)
+        self.model.more = more
+        scores = [h.score for h in hits]
         notes = [
             f"'{name}' wasn't searched: {reason}" for name, reason in outcome.skipped
         ]
         grouped = (
-            self.group_check.isChecked()
-            and len(outcome.groups) + len(outcome.skipped) > 1
+            self.group_check.isChecked() and len(groups_in) + len(outcome.skipped) > 1
         )
         if grouped:
             line = None
             if not fused and scores and searchtext.WEAKER_GAP is not None:
                 line = scores[0] - searchtext.WEAKER_GAP
             groups = sorted(
-                outcome.groups.items(),
+                groups_in.items(),
                 key=lambda kv: (-(kv[1][0].score if kv[1] else float("-inf")), kv[0]),
             )
             self.model.set_groups(
@@ -926,10 +970,14 @@ class SearchTab(QWidget):
             self.notice.hide()
         else:
             weaker = None if fused else searchtext.weaker_start(scores)
-            self.model.set_hits(outcome.hits, weaker, digits=digits)
+            self.model.set_hits(hits, weaker, digits=digits)
             self.notice.setText(" · ".join(notes))
-            self.notice.setVisible(bool(notes) and bool(outcome.hits))
+            self.notice.setVisible(bool(notes) and bool(hits))
         return notes
+
+    def _one_toggled(self, on: bool) -> None:
+        self.prefs.one_per_clip = on
+        self._group_toggled(self.group_check.isChecked())
 
     def _group_toggled(self, on: bool) -> None:
         self.prefs.group_by_collection = on

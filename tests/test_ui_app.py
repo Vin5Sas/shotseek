@@ -150,7 +150,7 @@ def test_the_window_has_six_tabs_and_a_theme_switch(window):
     window.show_theme("light")
     assert chosen == ["light"]
     assert window.theme_button.text().startswith("Light")
-    assert [b.isChecked() for b in window.theme_radios.buttons()] == [
+    assert [b.isChecked() for b in window.settings.theme_radios.buttons()] == [
         False,
         True,
         False,

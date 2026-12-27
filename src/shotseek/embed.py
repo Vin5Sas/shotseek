@@ -2,8 +2,11 @@
 
 shotseek never downloads a model. Weights are looked for, in order:
   1. a file given explicitly (--weights PATH)
-  2. the Hugging Face cache (HF_HOME), as left by `hf download <repo> <file>`
-  3. $HF_HOME/manual/<repo name, lower case>/<file>, for files downloaded with --local-dir
+  2. the file set for that model under [models] in shotseek.toml (or its environment
+     variable, e.g. $SHOTSEEK_WEIGHTS_CLIP_B32): a shared models folder, say
+  3. the Hugging Face cache (HF_HOME), as left by `hf download <repo> <file>`
+  4. $HF_HOME/manual/<repo name, lower case>/<file>, for files downloaded with --local-dir
+     (a symlink there to a file elsewhere works too)
 If none exists, the error says which file is needed and the command that would fetch it,
 so downloading stays the user's decision. Only .safetensors files are accepted: unlike
 pickle-based .bin/.pt files, they hold plain numbers and cannot run code when loaded.
@@ -81,12 +84,58 @@ def _from_hf_cache(spec: ModelSpec) -> Path | None:
     return None
 
 
+def _name_of(spec: ModelSpec) -> str | None:
+    return next((n for n, s in MODELS.items() if s == spec), None)
+
+
+def download_command(spec: ModelSpec) -> str:
+    """The command that would fetch the weights: shown, never run by shotseek."""
+    return (
+        f"HF_HUB_OFFLINE=0 uv run hf download {spec.repo} {spec.files[0]} "
+        f'--local-dir "{spec.manual_dir}"'
+    )
+
+
+@dataclass(frozen=True)
+class WeightsStatus:
+    path: Path | None  # the file that would be used, or None
+    found_in: str  # where: "shotseek.toml", "$SHOTSEEK_...", "Hugging Face cache", ...
+    problem: str  # why it can't be used, if path is None
+
+
+def weights_status(name: str) -> WeightsStatus:
+    """Which file a model would load and from where, without loading anything."""
+    try:
+        path = find_weights(get_spec(name))
+    except EmbedError as exc:
+        return WeightsStatus(None, "", str(exc))
+    configured = config.MODEL_WEIGHTS.get(name)
+    if configured is not None and path == configured:
+        source = config.SOURCES.get(config.MODEL_SETTINGS[name].key, (None, ""))[1]
+        return WeightsStatus(path, source, "")
+    spec = get_spec(name)
+    if path.parent == spec.manual_dir:
+        return WeightsStatus(path, "manual folder", "")
+    return WeightsStatus(path, "Hugging Face cache", "")
+
+
 def find_weights(spec: ModelSpec, weights: Path | None = None) -> Path:
     """Path of the model's .safetensors file on this machine, or an explanatory error."""
+    name = _name_of(spec)
+    configured = config.MODEL_WEIGHTS.get(name) if name else None
     if weights is not None:
         path = Path(weights).expanduser()
         if not path.is_file():
             raise EmbedError(f"weights file not found: {path}")
+    elif configured is not None:
+        # set on purpose, so a wrong path is an error, not a silent fallback
+        path = configured
+        if not path.is_file():
+            source = config.SOURCES.get(config.MODEL_SETTINGS[name].key, (None, "?"))[1]
+            raise EmbedError(
+                f"{name}: the weights file set in {source} isn't there: {path}\n"
+                f"  Fix or remove models.{name} (Settings tab, or shotseek.toml)."
+            )
     else:
         candidates = [spec.manual_dir / name for name in spec.files]
         path = _from_hf_cache(spec) or next(
@@ -97,8 +146,8 @@ def find_weights(spec: ModelSpec, weights: Path | None = None) -> Path:
                 f"no local weights for {spec.repo}.\n"
                 f"  Looked in the Hugging Face cache ({config.HF_HOME}) and {spec.manual_dir}.\n"
                 f"  shotseek does not download models. To fetch the file yourself:\n"
-                f"    HF_HUB_OFFLINE=0 uv run hf download {spec.repo} {spec.files[0]} "
-                f'--local-dir "{spec.manual_dir}"\n'
+                f"    {download_command(spec)}\n"
+                f"  or set its path under [models] in shotseek.toml (Settings tab),\n"
                 f"  or pass an existing file with --weights PATH."
             )
     if path.suffix != ".safetensors":

@@ -93,12 +93,17 @@ class DetailPane(QScrollArea):
         self.missing.setProperty("warning", True)
 
         self.reveal_button = QPushButton(reveal_label())
+        self.reveal_button.setToolTip("Show this clip's file in your file browser")
         self.open_button = QPushButton("Open in player")
+        self.open_button.setToolTip(
+            "Open the clip in your default video player (double-click a result does the same)"
+        )
         self.copy_button = QPushButton("Copy path")
         self.copy_button.setToolTip(
             "Copy the clip's full path. Right-click a result for path + timecode."
         )
         self.similar_button = QPushButton("Find similar")
+        self.similar_button.setToolTip("Search for shots that look like this one")
         self.reveal_button.clicked.connect(self._reveal)
         self.open_button.clicked.connect(self._open)
         self.copy_button.clicked.connect(self._copy)

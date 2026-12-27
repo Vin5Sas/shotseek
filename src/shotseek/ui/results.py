@@ -55,6 +55,7 @@ class ResultsModel(QAbstractListModel):
         self.rows: list = []
         self.weak_rows: set[int] = set()  # rows drawn dimmer (after a divider)
         self.digits = 3
+        self.more: dict = {}  # (collection, clip_id) -> other shots not shown
 
     def set_hits(self, hits, weaker_at: int | None, digits: int = 3, notes=()) -> None:
         self.beginResetModel()
@@ -132,10 +133,17 @@ class ResultsModel(QAbstractListModel):
             return row
         if role == WEAK:
             return index.row() in self.weak_rows
+        more = self.more.get((row.collection, row.clip_id), 0)
         if role == Qt.ItemDataRole.DisplayRole:
-            return searchtext.clip_label(row.clip_path, row.shot_index)
+            label = searchtext.clip_label(row.clip_path, row.shot_index)
+            return f"{label} +{more}" if more else label
         if role == Qt.ItemDataRole.ToolTipRole:
             extra = f"\nalso at: {', '.join(row.also_at)}" if row.also_at else ""
+            if more:
+                extra += (
+                    f"\n+{more}: {more} more shot{'s' if more != 1 else ''} of this "
+                    "clip matched (One result per clip shows the best one)"
+                )
             return (
                 f"{row.collection}/{row.clip_path}\nshot {row.shot_index}  "
                 f"{row.start_tc} - {row.end_tc}\nscore {row.score:.{self.digits}f}{extra}"

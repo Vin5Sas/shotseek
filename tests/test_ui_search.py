@@ -608,3 +608,36 @@ def test_refreshing_collections_never_leaves_blank_rows(tab):
         assert len(row.findChildren(QCheckBox)) == 1
         assert len(row.findChildren(QLabel)) == 1
     assert tab.sidebar.ticked() == ["raw"]  # the user's ticks survive a refresh
+
+
+def test_one_per_clip_keeps_each_clips_best_shot_in_order():
+    from types import SimpleNamespace as H
+
+    from shotseek.ui import searchtext
+
+    hits = [
+        H(collection="raw", clip_id="a", score=0.9),
+        H(collection="raw", clip_id="b", score=0.8),
+        H(collection="raw", clip_id="a", score=0.7),
+        H(collection="stock", clip_id="a", score=0.6),  # same id, other collection
+        H(collection="raw", clip_id="a", score=0.5),
+    ]
+    kept, more = searchtext.one_per_clip(hits)
+    assert [h.score for h in kept] == [0.9, 0.8, 0.6]
+    assert more == {("raw", "a"): 2}
+
+
+def test_one_result_per_clip_in_the_grid(tab):
+    search(tab, "forest")
+    clips = [(h.collection, h.clip_id) for h in tab.model.hits()]
+    assert len(clips) > len(set(clips))  # forest.mp4 has two shots
+    tab.one_check.setChecked(True)
+    kept = [(h.collection, h.clip_id) for h in tab.model.hits()]
+    assert len(kept) == len(set(kept)) == len(set(clips))
+    labels = [
+        tab.model.data(tab.model.index(i, 0)) for i in range(tab.model.rowCount())
+    ]
+    assert any(str(label).endswith("+1") for label in labels)
+    assert tab.prefs.one_per_clip
+    tab.one_check.setChecked(False)
+    assert len(tab.model.hits()) == len(clips)  # nothing was lost

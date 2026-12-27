@@ -1,20 +1,17 @@
 """The main window: six tabs, a theme switch, a status bar.
 
-Search, Browse, Library and Captions work; Settings grows in step 8 and Bench
-arrives with M7 (its tab says so until then).
+Search, Browse, Library, Captions and Settings work; Bench arrives with M7 (its
+tab says so until then).
 """
 
 from PySide6.QtCore import QByteArray, Qt, Signal, qVersion
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
-    QRadioButton,
     QStackedWidget,
     QTabBar,
     QToolButton,
@@ -22,23 +19,30 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shotseek import __version__, config
-from shotseek.ui import errors
+from shotseek import __version__
 from shotseek.ui import prefs as prefs_mod
 from shotseek.ui.browse_tab import BrowseTab
 from shotseek.ui.captions_tab import CaptionsTab
 from shotseek.ui.library_tab import LibraryTab
 from shotseek.ui.search_tab import SearchTab
+from shotseek.ui.settings_tab import THEME_LABELS, SettingsTab
 
-TABS = (  # name, placeholder text (empty: the tab is built; None: built below)
+TABS = (  # name, placeholder text (empty: the tab is built)
     ("Search", ""),
     ("Browse", ""),
     ("Library", ""),
     ("Captions", ""),
     ("Bench", "Your own test queries and A/B comparisons. Arrives with M7."),
-    ("Settings", None),
+    ("Settings", ""),
 )
-THEME_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
+TAB_TIPS = {
+    "Search": "Find shots by describing them, by example images, or by tags",
+    "Browse": "Every shot of a collection in a table, with its tags and caption",
+    "Library": "Add folders of clips, choose what's included, sync and clean",
+    "Captions": "Export keyframes for a vision model, import its captions",
+    "Bench": "Measure and compare search quality on your own queries (M7)",
+    "Settings": "Appearance, shotseek's settings, model files, where things are",
+}
 
 
 def _placeholder(text: str) -> QWidget:
@@ -81,9 +85,17 @@ class PageTabs(QWidget):
         layout.addWidget(self.header)
         layout.addWidget(self.stack, 1)
 
-    def addTab(self, page: QWidget, name: str) -> int:
+    def addTab(self, page: QWidget, name: str, tip: str = "") -> int:
         self.stack.addWidget(page)
-        return self.bar.addTab(name)
+        index = self.bar.addTab(name)
+        self.bar.setTabToolTip(index, tip)
+        return index
+
+    def tab_text(self, index: int) -> str:
+        return self.bar.tabText(index)
+
+    def tab_tooltip(self, index: int) -> str:
+        return self.bar.tabToolTip(index)
 
     def set_corner(self, widget: QWidget) -> None:
         self.header_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -122,6 +134,9 @@ class MainWindow(QMainWindow):
         self.browse = BrowseTab(service, prefs.thumb_budget_mb * 1024 * 1024)
         self.library = LibraryTab(service)
         self.captions = CaptionsTab(service)
+        self.settings = SettingsTab(service)
+        self.settings.theme_chosen.connect(self.theme_chosen.emit)
+        self.settings.models_changed.connect(self.library.reload)
         self.library.changed.connect(self._library_changed)
         self.captions.changed.connect(self._library_changed)
         self.browse.open_in_search.connect(self._open_in_search)
@@ -130,14 +145,15 @@ class MainWindow(QMainWindow):
             "Browse": self.browse,
             "Library": self.library,
             "Captions": self.captions,
+            "Settings": self.settings,
         }
         for name, text in TABS:
             if name in pages:
                 page = pages[name]
             else:
-                page = self._settings_page() if text is None else _placeholder(text)
+                page = _placeholder(text)
             page.setObjectName(f"tab_{name.lower()}")
-            self.tabs.addTab(page, name)
+            self.tabs.addTab(page, name, TAB_TIPS.get(name, ""))
         self.setCentralWidget(self.tabs)
 
         self.theme_button = QToolButton()
@@ -168,47 +184,11 @@ class MainWindow(QMainWindow):
                 activated=lambda i=i: self.tabs.setCurrentIndex(i),
             )
 
-    # --- settings tab (appearance only, for now) ---------------------------------
-
-    def _settings_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        box = QGroupBox("Appearance")
-        inner = QVBoxLayout(box)
-        self.theme_radios = QButtonGroup(box)
-        for key, label in THEME_LABELS.items():
-            radio = QRadioButton(label)
-            radio.setProperty("theme", key)
-            self.theme_radios.addButton(radio)
-            inner.addWidget(radio)
-        self.theme_radios.buttonClicked.connect(
-            lambda b: self.theme_chosen.emit(b.property("theme"))
-        )
-        hint = QLabel("System follows your computer's light or dark setting.")
-        hint.setEnabled(False)
-        inner.addWidget(hint)
-        layout.addWidget(box)
-        where = QGroupBox("Where shotseek keeps its files")
-        info = QVBoxLayout(where)
-        for label, path in (
-            ("Data folder", config.DATA_DIR),
-            ("Log", errors.logs_dir() / errors.LOG_NAME),
-            ("App preferences", prefs_mod.path()),
-        ):
-            line = QLabel(f"{label}: {path}")
-            line.setTextFormat(Qt.TextFormat.PlainText)
-            line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            info.addWidget(line)
-        layout.addWidget(where)
-        layout.addStretch(1)
-        return page
-
     def show_theme(self, mode: str) -> None:
         """Tick the current theme in the menu and on the Settings tab."""
         self.theme_actions[mode].setChecked(True)
         self.theme_button.setText(f"{THEME_LABELS[mode]}  ▾")
-        for b in self.theme_radios.buttons():
-            b.setChecked(b.property("theme") == mode)
+        self.settings.show_theme(mode)
 
     # --- layout memory -------------------------------------------------------------
 

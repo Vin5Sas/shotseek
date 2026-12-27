@@ -59,7 +59,18 @@ SETTINGS = (
     Setting(
         "media.video_extensions", "SHOTSEEK_VIDEO_EXTS", "list", "video file types"
     ),
+    # Where each model's .safetensors file is, if not in the Hugging Face cache.
+    # The names must match embed.MODELS (a test checks).
+    Setting(
+        "models.clip-b32", "SHOTSEEK_WEIGHTS_CLIP_B32", "path", "clip-b32 weights file"
+    ),
+    Setting(
+        "models.clip-l14", "SHOTSEEK_WEIGHTS_CLIP_L14", "path", "clip-l14 weights file"
+    ),
 )
+MODEL_SETTINGS = {
+    s.key.split(".", 1)[1]: s for s in SETTINGS if s.key.startswith("models.")
+}
 _BY_KEY = {s.key: s for s in SETTINGS}
 
 
@@ -187,6 +198,11 @@ CROP = _get("search.crop", "")
 TAG_SOURCE = _get("search.tag_source", "")
 DEVICE = _get("compute.device", "")
 
+# model name -> its weights file, if set ([models] in shotseek.toml or the environment)
+MODEL_WEIGHTS: dict[str, Path | None] = {
+    name: _get(setting.key, None) for name, setting in MODEL_SETTINGS.items()
+}
+
 # Must be set before any Hugging Face library is imported. A shared HF_HOME
 # from the shell (e.g. ~/.zshenv) always wins; this is only the fallback.
 _HF_FROM_ENV = bool(os.environ.get("HF_HOME", "").strip())
@@ -218,6 +234,12 @@ TEMPLATE = """\
 
 [media]
 # video_extensions = [".mp4", ".mov", ".m4v", ".mkv", ".mxf", ".avi", ".webm"]
+
+[models]
+# Where a model's weights file is, if it isn't in the Hugging Face cache (HF_HOME).
+# Only .safetensors files are used; shotseek never downloads a model.
+# clip-b32 = "/path/to/open_clip_model.safetensors"   # $SHOTSEEK_WEIGHTS_CLIP_B32
+# clip-l14 = "/path/to/open_clip_model.safetensors"   # $SHOTSEEK_WEIGHTS_CLIP_L14
 """
 
 
