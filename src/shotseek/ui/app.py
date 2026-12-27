@@ -47,6 +47,32 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
     from shotseek.ui.window import MainWindow
     from shotseek.ui.workers import Workers
 
+    # Ctrl+C / SIGTERM, from the very start: a stop that arrives while the app is
+    # still starting (slow machines take a while to build the window) is remembered
+    # and carried out as soon as the event loop runs, so the same clean shutdown
+    # always happens. Python only sees signals while it runs; a light timer below
+    # gives it a moment every 200 ms even while Qt waits for events.
+    window = None
+    stop_requested = False
+
+    def stop(*_):
+        nonlocal stop_requested
+        stop_requested = True
+        log.info("stop requested (signal)")
+        if QApplication.instance() is not None:
+            QTimer.singleShot(0, lambda: window is not None and window.close())
+
+    old_handlers = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            old_handlers[sig] = signal.signal(sig, stop)
+        except (ValueError, OSError):  # not the main thread / not supported here
+            pass
+
+    def restore_handlers() -> None:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+
     log_file = errors.setup_logging()
     log.info("starting shotseek %s (Qt %s)", __version__, qVersion())
     if removed:
@@ -56,6 +82,7 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
     except qt_safety.QtSafetyError as exc:  # a clear message instead of Qt failing
         log.error("%s", exc)
         errors.remove_logging()
+        restore_handlers()
         raise QtMissing(str(exc)) from None
     app = QApplication.instance() or QApplication(sys.argv[:1])
     qt_safety.restrict_after_start(app)
@@ -67,6 +94,7 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
         instance.request_raise()
         print("shotseek is already open: bringing its window to the front")
         errors.remove_logging()
+        restore_handlers()
         return 0
 
     prefs = Prefs.load()
@@ -97,19 +125,7 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
 
     instance.watch(raise_window)
 
-    # Ctrl+C / SIGTERM: Python only sees signals while it runs, so a light timer
-    # gives it a moment every 200 ms even while Qt waits for events.
-    def stop(*_):
-        log.info("stop requested (signal)")
-        window.close()
-
     reporter.on_interrupt = stop
-    old_handlers = {}
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            old_handlers[sig] = signal.signal(sig, stop)
-        except (ValueError, OSError):  # not the main thread / not supported here
-            pass
     heartbeat = QTimer()
     heartbeat.timeout.connect(lambda: None)
     heartbeat.start(200)
@@ -134,13 +150,19 @@ def main(quit_after_ms: int | None = None, self_test: bool = False) -> int:
         service.unload_models()
         instance.release()
         reporter.uninstall()
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
+        restore_handlers()
         log.info("stopped cleanly")
 
     app.aboutToQuit.connect(clean_up)
     if quit_after_ms is not None:
         QTimer.singleShot(quit_after_ms, window.close)
+
+    def ready() -> None:
+        log.info("ready: window open, event loop running")
+        if stop_requested:  # asked to stop while starting: do it now
+            window.close()
+
+    QTimer.singleShot(0, ready)
     code = app.exec()
     clean_up()
     if self_test:

@@ -376,12 +376,8 @@ def _log(tmp_path) -> str:
 def _wait_running(tmp_path, proc, timeout=30):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if (
-            "starting shotseek" in _log(tmp_path)
-            and (tmp_path / "data" / "locks" / "shotseek-ui.qlock").exists()
-        ):
-            time.sleep(0.5)  # past start-up, into the event loop
-            return
+        if "ready: window open, event loop running" in _log(tmp_path):
+            return  # the app logs this once its event loop runs (no fixed delay)
         if proc.poll() is not None:
             output = proc.output_file.read_text(encoding="utf-8", errors="replace")
             pytest.fail(f"the app exited early: {output}")
@@ -514,3 +510,17 @@ def test_the_real_plugin_folder_holds_the_platform_in_use():
     assert folder.is_relative_to(Path(PySide6.__file__).resolve().parent)  # its own
     names = [p.name.lower() for p in (folder / "platforms").iterdir()]
     assert any("offscreen" in n for n in names)  # what the tests (and CI) draw with
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_a_stop_during_start_up_still_closes_cleanly(tmp_path):
+    # a slow machine (CI's virtual Macs) may still be building the window when the
+    # signal arrives: it must be remembered, not kill the app or be lost
+    proc = _start(tmp_path, "--quit-after", "30000")
+    end = time.monotonic() + 30
+    while "starting shotseek" not in _log(tmp_path) and time.monotonic() < end:
+        time.sleep(0.01)
+    time.sleep(0.05)  # inside start-up, before the window is ready
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=20) == 0
+    assert "stopped cleanly" in _log(tmp_path)
