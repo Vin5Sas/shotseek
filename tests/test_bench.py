@@ -1,0 +1,299 @@
+"""The test bench (M7): questions from files, robustness checks, judgments, saved runs.
+
+Runs against the fake library of tests/helpers.py: collections raw (beach, forest,
+snow, city) and stock (harbour, desert), and a fake model for which the text "beach"
+and an image of the beach clip get the same vector.
+"""
+
+import json
+
+import pytest
+from helpers import build_library
+from PIL import Image
+from typer.testing import CliRunner
+
+from shotseek import config, embed, testbench
+from shotseek.cli import app
+
+VARIANT = embed.variant_name(embed.DEFAULT_MODEL, embed.DEFAULT_CROP)
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    return build_library(tmp_path, monkeypatch)
+
+
+def _keys(corpus):
+    """(collection, clip_id, shot, k, frame) of every keyframe."""
+    out = []
+    for c in corpus.collections:
+        for row in c.conn.execute(
+            "SELECT clip_id, shot_index, k, frame FROM keyframes ORDER BY 1, 2, 3"
+        ):
+            out.append((c.name, *row))
+    return out
+
+
+def _settings(**changes):
+    base = {
+        "collections": ["raw", "stock"],
+        "model": embed.DEFAULT_MODEL,
+        "crop": embed.DEFAULT_CROP,
+        "image_samples": 0,
+    }
+    base.update(changes)
+    return testbench.RunSettings(**base)
+
+
+def test_clips_are_ranked_once_each_across_collections(library):
+    with testbench.open_corpus(["raw", "stock"], VARIANT) as corpus:
+        assert corpus.clip_count == 6
+        embedder = embed.load_embedder(embed.DEFAULT_MODEL)
+        vector = embedder.encode_text(["desert"])[0]
+        ranked = testbench.rank_clips(corpus, vector)
+    assert ranked[0][0] == ("stock", "desert")
+    assert len(ranked) == 6  # city has 3 keyframes in 2 shots, still one entry
+    assert len({k for k, _ in ranked}) == 6
+
+
+def test_missing_index_or_variant_is_explained(library):
+    with pytest.raises(testbench.BenchError, match="no index for collection 'nope'"):
+        testbench.open_corpus(["nope"], VARIANT)
+    with pytest.raises(testbench.BenchError, match="has no clip-l14"):
+        testbench.open_corpus(["raw"], "clip-l14")
+    with pytest.raises(testbench.BenchError, match="at least one"):
+        testbench.open_corpus([], VARIANT)
+
+
+def test_descriptions_file_one_keyframe_per_shot_and_bad_lines_skipped(
+    library, tmp_path
+):
+    with testbench.open_corpus(["raw", "stock"], VARIANT) as corpus:
+        lines = []
+        for _, cid, shot, k, frame in _keys(corpus):
+            lines.append(
+                json.dumps(
+                    {
+                        "key": f"{cid}/{shot}/{k}/{frame}",
+                        "query_short": cid,  # the fake model finds the clip by name
+                        "query_specific": "beach" if cid != "beach" else "forest",
+                        "description": "x" * (testbench.MAX_QUERY_CHARS + 1),
+                    }
+                )
+            )
+        lines += [
+            "not json",
+            json.dumps({"key": "../../etc", "query_short": "beach"}),
+            json.dumps({"key": "zzz/1/1/1", "query_short": "beach"}),
+            json.dumps({"key": "beach/1/1/60", "query_short": "be\u202ech"}),
+        ]
+        path = tmp_path / "desc.jsonl"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        questions, report = testbench.load_descriptions(path, corpus)
+
+    shots = 8  # beach 1, forest 2, snow 1, city 2, harbour 1, desert 1
+    assert report.used == shots
+    assert {q.source for q in questions} == {"desc_short", "desc_specific"}
+    assert sum(q.source == "desc_short" for q in questions) == shots
+    assert report.skipped["not valid JSON"] == 1
+    assert report.skipped["missing or malformed key"] == 1
+    assert report.skipped["clip not in these collections"] == 1
+    # city shot 1 and desert's only shot have two keyframes each: the second ones are
+    # skipped, as is the repeated beach key
+    assert report.skipped["another keyframe of a shot already used"] == 3
+    assert len(report.sha256) == 64
+
+
+def test_text_with_hidden_or_control_characters_is_not_a_question():
+    assert testbench._clean("beach") == "beach"
+    assert testbench._clean("  two\n  lines ") == "two lines"
+    assert testbench._clean("be\u202ech") is None
+    assert testbench._clean("tab\x07bell") is None
+    assert testbench._clean("zero\u200bwidth") is None
+    assert testbench._clean(42) is None
+    assert testbench._clean("") is None
+
+
+def test_run_scores_each_source_and_lists_misses(library, tmp_path):
+    with testbench.open_corpus(["raw", "stock"], VARIANT) as corpus:
+        lines = [
+            json.dumps(
+                {
+                    "key": f"{cid}/{shot}/{k}/{frame}",
+                    "query_short": cid,
+                    "query_specific": "beach",
+                }
+            )
+            for _, cid, shot, k, frame in _keys(corpus)
+        ]
+    desc = tmp_path / "desc.jsonl"
+    desc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    titles = tmp_path / "titles.csv"
+    titles.write_text(
+        "file,title,credit\nbeach.mp4,beach,a\nharbour.mp4,harbour,b\n"
+        "gone.mp4,anything,c\ndesert.mp4,,d\n",
+        encoding="utf-8",
+    )
+    record = testbench.run(_settings(descriptions=desc, titles=titles))
+
+    by_source = {r["source"]: r for r in record["sources"]}
+    assert by_source["desc_short"]["recall"]["1"] == 1.0
+    assert by_source["desc_short"]["mrr"] == 1.0
+    # "beach" is right only for the beach clip's shot: 1 of 8 shots
+    assert by_source["desc_specific"]["recall"]["1"] == pytest.approx(1 / 8, abs=1e-3)
+    assert len(by_source["desc_specific"]["misses"]) == 7
+    assert by_source["titles"]["questions"] == 2
+    assert by_source["titles"]["recall"]["1"] == 1.0
+    titles_input = next(i for i in record["inputs"] if i["source"] == "titles")
+    assert titles_input["skipped"] == {
+        "file not in these collections": 1,
+        "empty or unusable text": 1,
+    }
+    assert record["phrasing"]["pairs"] == 8
+    assert record["clips"] == 6
+    lines = list(testbench.summary_lines(record, misses=3))
+    assert any("desc_specific" in x and "R@" not in x for x in lines)
+    assert any("not ranked first" in x for x in lines)
+
+
+def test_manifest_matches_paths_and_reports_missing_columns(library, tmp_path):
+    good = tmp_path / "gold.csv"
+    good.write_text("filename,description\nsnow.mp4,snow\n", encoding="utf-8")
+    record = testbench.run(_settings(manifest=good))
+    assert record["sources"][0]["source"] == "manifest"
+    assert record["sources"][0]["recall"]["1"] == 1.0
+    bad = tmp_path / "bad.csv"
+    bad.write_text("file,text\nsnow.mp4,snow\n", encoding="utf-8")
+    with pytest.raises(testbench.BenchError, match="no column 'description'"):
+        testbench.run(_settings(manifest=bad))
+
+
+def test_oversized_or_missing_input_files_are_refused(library, tmp_path, monkeypatch):
+    with pytest.raises(testbench.BenchError, match="no file"):
+        testbench.run(_settings(titles=tmp_path / "missing.csv"))
+    big = tmp_path / "big.jsonl"
+    big.write_text("x" * 200, encoding="utf-8")
+    monkeypatch.setattr(testbench, "MAX_FILE_BYTES", 100)
+    with pytest.raises(testbench.BenchError, match="larger than"):
+        testbench.run(_settings(descriptions=big))
+
+
+def test_nothing_to_measure_is_an_error(library):
+    with pytest.raises(testbench.BenchError, match="nothing to measure"):
+        testbench.run(_settings(use_judgments=False))
+
+
+def test_edited_keyframes_still_find_their_clip(library, tmp_path):
+    with testbench.open_corpus(["raw", "stock"], VARIANT) as corpus:
+        for c in corpus.collections:
+            for (frame,) in c.conn.execute("SELECT keyframe FROM keyframes"):
+                path = config.CACHE_DIR / frame
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (64, 36), (200, 120, 40)).save(path)
+    record = testbench.run(_settings(image_samples=5, use_judgments=False))
+    images = record["images"]
+    assert images["samples"] == 5
+    assert set(images["edits"]) == set(testbench.IMAGE_EDITS)
+    for result in images["edits"].values():
+        assert result["images"] == 5
+        assert result["recall_1"] == 1.0
+    # the edited copies lived in a temporary folder that is gone again
+    assert not any(config.CACHE_DIR.rglob("*darker*"))
+
+
+def test_judgments_newest_wins_clear_forgets_and_junk_is_ignored(library):
+    J = testbench.Judgment
+    testbench.add_judgment(J("desert", "stock", "desert", "desert.mp4", "up"))
+    testbench.add_judgment(J("desert", "raw", "beach", "beach.mp4", "up"))
+    testbench.add_judgment(J("desert", "raw", "beach", "beach.mp4", "down"))
+    testbench.add_judgment(J("snow", "raw", "snow", "snow.mp4", "up"))
+    testbench.remove_judgment("snow", "raw", "snow")
+    with open(testbench.judgments_file(), "a", encoding="utf-8") as fh:
+        fh.write("garbage\n[1, 2]\n" + json.dumps({"query": 5}) + "\n")
+    verdicts = testbench.load_judgments()
+    assert verdicts == {
+        ("desert", "stock", "desert"): "up",
+        ("desert", "raw", "beach"): "down",
+    }
+    with pytest.raises(testbench.BenchError, match="verdict"):
+        testbench.add_judgment(J("x", "raw", "beach", "beach.mp4", "maybe"))
+    with pytest.raises(testbench.BenchError, match="empty"):
+        testbench.add_judgment(J("\x00", "raw", "beach", "beach.mp4", "up"))
+
+
+def test_judged_queries_are_rerun(library, monkeypatch):
+    J = testbench.Judgment
+    testbench.add_judgment(J("desert", "stock", "desert", "desert.mp4", "up"))
+    testbench.add_judgment(J("desert", "raw", "beach", "beach.mp4", "down"))
+    monkeypatch.setattr(testbench, "JUDGE_TOP", 1)
+    record = testbench.run(_settings())
+    assert record["judgments"] == {
+        "queries": 1,
+        "liked": 1,
+        "liked_in_top10": 1.0,
+        "disliked": 1,
+        "disliked_in_top10": 0.0,
+    }
+    # judgments about clips outside the chosen collections are left out
+    record = testbench.run(_settings(collections=["raw"]))
+    assert record["judgments"]["liked"] == 0
+    assert record["judgments"]["disliked"] == 1
+
+
+def test_runs_are_saved_never_overwritten_and_listed(library, tmp_path):
+    record = {"settings": {"variant": "Clip B/32"}, "sources": []}
+    first = testbench.save_run(record)
+    second = testbench.save_run(record)
+    assert first != second
+    assert first.parent == testbench.runs_dir()
+    assert not list(testbench.runs_dir().glob("*.tmp"))
+    (testbench.runs_dir() / "notes.txt").write_text("x", encoding="utf-8")
+    listed = testbench.list_runs()
+    assert set(listed) == {first, second}
+    assert testbench.load_run(first)["settings"]["variant"] == "Clip B/32"
+    junk = testbench.runs_dir() / "20260101-000000_x.json"
+    junk.write_text("[1]", encoding="utf-8")
+    with pytest.raises(testbench.BenchError, match="not a run record"):
+        testbench.load_run(junk)
+
+
+def test_bench_commands(library, tmp_path):
+    runner = CliRunner()
+    titles = tmp_path / "titles.csv"
+    titles.write_text("file,title\nbeach.mp4,beach\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            "bench",
+            "run",
+            "--collection",
+            "raw",
+            "--collection",
+            "stock",
+            "--titles",
+            str(titles),
+            "--images",
+            "0",
+            "--note",
+            "first try",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "titles" in result.output and "saved:" in result.output
+    listed = runner.invoke(app, ["bench", "runs"])
+    assert listed.exit_code == 0 and "first try" in listed.output
+    name = testbench.list_runs()[0].name
+    shown = runner.invoke(app, ["bench", "show", name])
+    assert shown.exit_code == 0 and "titles" in shown.output
+    for bad in ("../collections.toml", "nope.json"):
+        refused = runner.invoke(app, ["bench", "show", bad])
+        assert refused.exit_code == 1
+    failed = runner.invoke(
+        app, ["bench", "run", "--collection", "raw", "--titles", str(tmp_path / "x")]
+    )
+    assert failed.exit_code == 1
+    unsaved = runner.invoke(
+        app,
+        ["bench", "run", "--collection", "raw", "--titles", str(titles), "--no-save"],
+    )
+    assert unsaved.exit_code == 0 and "saved:" not in unsaved.output

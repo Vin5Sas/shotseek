@@ -39,6 +39,7 @@ from shotseek import (
     store,
     synth,
     tags,
+    testbench,
 )
 from shotseek.log import get_logger, setup_logging
 
@@ -2436,6 +2437,170 @@ def uninstall_cmd(
         "  - developers only: 'uv run pre-commit uninstall' (git hook) and "
         "~/.cache/pre-commit (hook tools)"
     )
+
+
+# --- bench: measure search quality (M7) --------------------------------------------------
+
+bench_app = typer.Typer(
+    help="Measure search quality on your collections and keep every run (Dev mode).",
+    no_args_is_help=True,
+)
+app.add_typer(bench_app, name="bench")
+
+
+@bench_app.command(name="run")
+def bench_run(
+    collections: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--collection",
+            help="Collection(s) to search together (repeatable). Default: the usual one.",
+        ),
+    ] = None,
+    model: Annotated[str | None, _MODEL] = None,
+    crop: Annotated[str | None, _CROP] = None,
+    descriptions: Annotated[
+        Path | None,
+        typer.Option(
+            "--descriptions",
+            help="JSON Lines of model-written descriptions per keyframe (docs/bench.md).",
+        ),
+    ] = None,
+    titles: Annotated[
+        Path | None,
+        typer.Option("--titles", help="CSV of human-written titles per file."),
+    ] = None,
+    titles_query_column: Annotated[
+        str, typer.Option("--titles-query-column", help="Column with the title.")
+    ] = "title",
+    titles_file_column: Annotated[
+        str, typer.Option("--titles-file-column", help="Column naming the file.")
+    ] = "file",
+    manifest_path: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="CSV of your own descriptions (gold set)."),
+    ] = None,
+    query_column: Annotated[
+        str, typer.Option("--query-column", help="Manifest column with the query.")
+    ] = "description",
+    file_column: Annotated[
+        str, typer.Option("--file-column", help="Manifest column naming the clip.")
+    ] = "filename",
+    images: Annotated[
+        int,
+        typer.Option(
+            "--images",
+            min=0,
+            max=2000,
+            help="Keyframes to edit (darker, cropped, low quality) for the robustness "
+            "check; 0 = skip.",
+        ),
+    ] = 40,
+    no_judgments: Annotated[
+        bool, typer.Option("--no-judgments", help="Leave out your 👍/👎 judgments.")
+    ] = False,
+    no_templates: Annotated[bool, _NO_TEMPLATES] = False,
+    note: Annotated[
+        str, typer.Option("--note", help="A few words saved with the run.")
+    ] = "",
+    misses: Annotated[
+        int, typer.Option("--misses", min=0, help="List up to N misses per source.")
+    ] = 0,
+    no_save: Annotated[
+        bool, typer.Option("--no-save", help="Print only; do not keep the run.")
+    ] = False,
+) -> None:
+    """Ask every question, check robustness, print the scores and save the run."""
+    try:
+        names = searching.resolve_collections(collections, False)
+        if model is None or crop is None:
+            conn, _ = _open_db(names[0])
+            try:
+                variant = searching.search_model(conn, names[0], model, crop)
+            finally:
+                conn.close()
+            model, crop = embed.split_variant(variant)
+        settings = testbench.RunSettings(
+            collections=names,
+            model=model,
+            crop=crop,
+            templates=not no_templates,
+            descriptions=descriptions,
+            titles=titles,
+            titles_query_column=titles_query_column,
+            titles_file_column=titles_file_column,
+            manifest=manifest_path,
+            manifest_query_column=query_column,
+            manifest_file_column=file_column,
+            image_samples=images,
+            use_judgments=not no_judgments,
+            note=note,
+        )
+        record = testbench.run(settings, on_progress=lambda m: typer.echo(m))
+    except (
+        testbench.BenchError,
+        store.StoreError,
+        embed.EmbedError,
+        library.LibraryError,
+    ) as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    typer.echo("")
+    for line in testbench.summary_lines(record, misses):
+        typer.echo(line)
+    if not no_save:
+        path = testbench.save_run(record)
+        typer.echo(f"\nsaved: {path}")
+        typer.echo(f"to remove it: delete that file (all runs: {testbench.runs_dir()})")
+
+
+@bench_app.command(name="runs")
+def bench_runs(
+    limit: Annotated[
+        int, typer.Option("--limit", min=1, help="Show the newest N.")
+    ] = 20,
+) -> None:
+    """List saved runs, newest first."""
+    runs = testbench.list_runs()
+    if not runs:
+        typer.echo("no saved runs yet: shotseek bench run ...")
+        return
+    for path in runs[:limit]:
+        try:
+            record = testbench.load_run(path)
+        except testbench.BenchError as exc:
+            typer.echo(f"{path.name}  (unreadable: {exc})")
+            continue
+        best = max((r["recall"]["5"] for r in record["sources"]), default=None)
+        shown = "-" if best is None else f"{best:.2f}"
+        s = record["settings"]
+        typer.echo(
+            f"{path.name}  {', '.join(s['collections'])}  best R@5 {shown}"
+            + (f"  ({s['note']})" if s.get("note") else "")
+        )
+
+
+@bench_app.command(name="show")
+def bench_show(
+    run_name: Annotated[
+        str, typer.Argument(help="File name from 'shotseek bench runs'.")
+    ],
+    misses: Annotated[
+        int, typer.Option("--misses", min=0, help="List up to N misses per source.")
+    ] = 10,
+) -> None:
+    """Print a saved run again, with its misses."""
+    path = testbench.runs_dir() / run_name
+    if not testbench.RUN_NAME_RE.match(run_name) or not path.is_file():
+        log.error("no saved run named %r (see 'shotseek bench runs')", run_name)
+        raise typer.Exit(code=1)
+    try:
+        record = testbench.load_run(path)
+    except testbench.BenchError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(code=1) from None
+    for line in testbench.summary_lines(record, misses):
+        typer.echo(line)
 
 
 @app.command(name="ui")
