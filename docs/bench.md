@@ -54,6 +54,12 @@ Results are counted per clip (a clip's best shot stands for it), like the app's
 - **Recall@K**: share of questions whose right clip is among the first K clips.
 - **MRR** (mean reciprocal rank): the average of 1/position: 1st = 1, 2nd = 0.5,
   3rd = 0.33, never found = 0. One number that rewards finding the clip early.
+- **group questions**: words shared by several titles ("butterfly", "jewelry") become
+  questions with several right answers: every clip whose title has the word. Scored
+  with **mAP** (mean average precision): for each group, the precision at the
+  position of every right clip, averaged. It rewards putting *all* the right clips
+  near the top, which single-answer questions can't measure. Vague words (video,
+  close, beautiful...) and words naming more than 20% of the clips are left out.
 - **phrasing**: for each shot, the short and the specific query should agree. Top-10
   overlap is the share of clips the two top-10 lists have in common; "same first
   clip" is how often both put the same clip first.
@@ -70,7 +76,24 @@ uv run shotseek bench run --collection raw --collection pexels_mixed \
     --descriptions PATH/bench_descriptions.jsonl --titles PATH/titles.csv
 uv run shotseek bench runs              # saved runs, newest first
 uv run shotseek bench show RUN_FILE     # one run again, with its misses
+uv run shotseek bench compare OLD NEW   # two runs side by side
 ```
+
+`compare` warns when two runs were not asked the same questions on the same clips
+(different collections, or a question file that changed): their numbers don't
+compare directly.
+
+## In the app (Dev mode)
+
+Settings → Developer → **Dev mode** shows the **Bench** tab and adds 👍/👎 to the
+result details on the Search tab. Off by default; everyday searching never needs it.
+
+- **👍/👎**: after a search with words only (no exclusions, images or Find similar),
+  mark whether the selected result is a right answer for those words. Click again to
+  take it back. Each click is one line in `data/bench/judgments.jsonl`.
+- **Bench tab**: tick collections, pick the question files, Run test (the same
+  `shotseek bench run`, in its own process, with Cancel). Saved runs are listed
+  newest first; select one for its report, two to compare, Delete to remove.
 
 Options: `--model` / `--crop` (default: what the first collection was indexed with),
 `--manifest FILE` with `--query-column` / `--file-column`, `--images N` (0 skips the

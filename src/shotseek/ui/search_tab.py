@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shotseek import embed, history, library, query, store, tags
+from shotseek import embed, history, library, query, store, tags, testbench
 from shotseek.searching import SearchRequest
 from shotseek.ui import searchtext
 from shotseek.ui.detail import DetailPane, open_hit, reveal
@@ -538,6 +538,8 @@ class SearchTab(QWidget):
         self._was_busy: set[str] = set()
         self._keep_view = None  # (scroll position, selected shot) kept across Show more
         self._collapsed: set[str] = set()  # folded collections in the grouped view
+        self.dev_mode = prefs.dev_mode  # 👍/👎 in the detail pane
+        self._verdicts: dict | None = None  # judgments, read when first needed
 
         # search bar row
         self.bar = SearchBar()
@@ -678,6 +680,7 @@ class SearchTab(QWidget):
         self.detail = DetailPane(self.thumbs)
         self.detail.find_similar.connect(self.find_similar)
         self.detail.player_choice = lambda: self.prefs.player
+        self.detail.judged.connect(self._judged)
         self.detail.more_clicked.connect(
             lambda: self.detail.hit is not None and self.show_strip(self.detail.hit)
         )
@@ -1134,6 +1137,86 @@ class SearchTab(QWidget):
         self.detail.show_shot(hit, info)
         shots = len(self._clip_shots.get((hit.collection, hit.clip_id), []))
         self.detail.set_more(shots if self.one_check.isChecked() else 0)
+        self._show_judging(hit)
+
+    # --- judging results (Dev mode) -------------------------------------------------------
+
+    def set_dev_mode(self, on: bool) -> None:
+        self.dev_mode = on
+        self._verdicts = None  # read again: the file may have changed meanwhile
+        if self.detail.hit is not None:
+            self._show_judging(self.detail.hit)
+        else:
+            self.detail.show_judging(False)
+
+    def judge_query(self) -> tuple[str, str]:
+        """(the words of the last search, '') if its results can be judged, else
+        ('', why not). Judging needs words alone: exclusions, images and Find similar
+        change what a right answer means."""
+        r = self.last_request
+        if r is None or not r.text.strip():
+            return "", "Search with words to judge the results."
+        if r.exclude or r.images or r.likes:
+            return "", (
+                "Judging works for searches with words only (no exclusions, images "
+                "or Find similar)."
+            )
+        text = testbench.clean_query(r.text)
+        if not text:
+            return "", "These words can't be stored as a test question."
+        return text, ""
+
+    def _verdict_map(self) -> dict:
+        if self._verdicts is None:
+            try:
+                self._verdicts = testbench.load_judgments()
+            except testbench.BenchError:
+                self._verdicts = {}
+        return self._verdicts
+
+    def _show_judging(self, hit) -> None:
+        if not self.dev_mode:
+            self.detail.show_judging(False)
+            return
+        text, why = self.judge_query()
+        verdict = (
+            self._verdict_map().get((text, hit.collection, hit.clip_id))
+            if text
+            else None
+        )
+        self.detail.show_judging(True, text, verdict, why)
+
+    def _judged(self, hit, verdict: str) -> None:
+        text, why = self.judge_query()
+        if not text:
+            self.status.emit(why)
+            return
+        key = (text, hit.collection, hit.clip_id)
+        try:
+            if verdict == "clear":
+                testbench.remove_judgment(text, hit.collection, hit.clip_id)
+                self._verdict_map().pop(key, None)
+                self.status.emit(f"Judgment removed for “{text}”")
+            else:
+                variant = self.last_outcome.variant if self.last_outcome else ""
+                testbench.add_judgment(
+                    testbench.Judgment(
+                        text,
+                        hit.collection,
+                        hit.clip_id,
+                        hit.clip_path,
+                        verdict,
+                        variant,
+                    )
+                )
+                self._verdict_map()[key] = verdict
+                mark = "👍" if verdict == "up" else "👎"
+                self.status.emit(
+                    f"Saved {mark} for “{text}”: {Path(hit.clip_path).name}"
+                )
+        except (OSError, testbench.BenchError) as exc:
+            self.status.emit(f"Couldn't save the judgment: {exc}")
+            self._show_judging(hit)
 
     def find_similar(self, hit) -> None:
         self.bar.edit.clear()

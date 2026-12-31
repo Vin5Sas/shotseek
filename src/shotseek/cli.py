@@ -2580,6 +2580,27 @@ def bench_runs(
         )
 
 
+@bench_app.command(name="compare")
+def bench_compare(
+    older: Annotated[str, typer.Argument(help="Run A (file name from 'bench runs').")],
+    newer: Annotated[str, typer.Argument(help="Run B, compared with A.")],
+) -> None:
+    """Two saved runs side by side, with a warning if they don't compare fairly."""
+    records = []
+    for name in (older, newer):
+        path = testbench.runs_dir() / name
+        if not testbench.RUN_NAME_RE.match(name) or not path.is_file():
+            log.error("no saved run named %r (see 'shotseek bench runs')", name)
+            raise typer.Exit(code=1)
+        try:
+            records.append(testbench.load_run(path))
+        except testbench.BenchError as exc:
+            log.error("%s", exc)
+            raise typer.Exit(code=1) from None
+    for line in testbench.compare_lines(*records):
+        typer.echo(line)
+
+
 @bench_app.command(name="show")
 def bench_show(
     run_name: Annotated[

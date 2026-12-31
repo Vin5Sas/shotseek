@@ -1,6 +1,7 @@
 """The detail pane: the selected shot's keyframes, its place in the clip, tags,
 caption, and actions (Show in Finder, Open in player, Copy path,
-Find similar).
+Find similar). In Dev mode it also offers 👍/👎: is this a right answer for the words
+searched? (The Bench re-asks those searches later.)
 """
 
 import subprocess
@@ -50,6 +51,7 @@ class DetailPane(QScrollArea):
 
     find_similar = Signal(object)  # the Hit
     more_clicked = Signal()  # "All N matching shots" pressed
+    judged = Signal(object, str)  # the Hit, "up", "down" or "clear"
 
     def __init__(self, thumbs, parent=None):
         super().__init__(parent)
@@ -119,6 +121,31 @@ class DetailPane(QScrollArea):
         self.similar_button.clicked.connect(
             lambda: self.hit and self.find_similar.emit(self.hit)
         )
+        # Dev mode: judge the result for the words searched
+        self.judge_box = QWidget()
+        judge = QGridLayout(self.judge_box)
+        judge.setContentsMargins(0, 4, 0, 0)
+        judge.setSpacing(8)
+        self.judge_note = _label(muted=True)
+        self.up_button = QPushButton("👍 Right answer")
+        self.up_button.setCheckable(True)
+        self.up_button.setToolTip(
+            "This clip is a right answer for the words you searched. Saved for the "
+            "Bench (click again to take it back)."
+        )
+        self.down_button = QPushButton("👎 Wrong answer")
+        self.down_button.setCheckable(True)
+        self.down_button.setToolTip(
+            "This clip should not be among the results for these words. Saved for "
+            "the Bench (click again to take it back)."
+        )
+        self.up_button.clicked.connect(self._judge_up)
+        self.down_button.clicked.connect(self._judge_down)
+        judge.addWidget(self.judge_note, 0, 0, 1, 2)
+        judge.addWidget(self.up_button, 1, 0)
+        judge.addWidget(self.down_button, 1, 1)
+        self.judge_box.hide()
+
         buttons = QGridLayout()
         buttons.setSpacing(8)
         for i, b in enumerate(
@@ -154,6 +181,7 @@ class DetailPane(QScrollArea):
         inner.addWidget(self.missing)
         inner.addLayout(buttons)
         inner.addWidget(self.more_button)
+        inner.addWidget(self.judge_box)
         layout.addWidget(self.parts)
         layout.addStretch(1)
         self.parts.hide()
@@ -224,6 +252,42 @@ class DetailPane(QScrollArea):
         self.open_button.setEnabled(found)
         self._fill_strip()
         self._show_frame()
+
+    # --- judging (Dev mode) ------------------------------------------------------------------
+
+    def show_judging(
+        self, visible: bool, query: str = "", verdict: str | None = None, why: str = ""
+    ) -> None:
+        """Offer 👍/👎 for the shown result. query: the words searched (empty: judging
+        isn't possible for this search, and why says so)."""
+        self.judge_box.setVisible(visible)
+        if not visible:
+            return
+        can = bool(query)
+        self.up_button.setEnabled(can)
+        self.down_button.setEnabled(can)
+        self.up_button.setChecked(can and verdict == "up")
+        self.down_button.setChecked(can and verdict == "down")
+        shown = query if len(query) <= 60 else query[:57] + "…"
+        self.judge_note.setText(
+            f"For “{shown}”, is this clip a right answer?" if can else why
+        )
+
+    def _judge_up(self) -> None:
+        self._judge("up", self.up_button)
+
+    def _judge_down(self) -> None:
+        self._judge("down", self.down_button)
+
+    def _judge(self, verdict: str, button: QPushButton) -> None:
+        if self.hit is None:
+            return
+        other = self.down_button if button is self.up_button else self.up_button
+        if button.isChecked():
+            other.setChecked(False)
+            self.judged.emit(self.hit, verdict)
+        else:  # clicked again: take it back
+            self.judged.emit(self.hit, "clear")
 
     def _frames(self) -> tuple[tuple[Path, Path], ...]:
         if self.info and self.info.keyframes:

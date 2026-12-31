@@ -1,7 +1,7 @@
 """The main window: six tabs, a theme switch, a status bar.
 
-Search, Browse, Library, Captions and Settings work; Bench arrives with M7 (its
-tab says so until then).
+The Bench tab is for whoever sets shotseek up: it is hidden unless Dev mode is on
+(Settings).
 """
 
 from PySide6.QtCore import QByteArray, Qt, Signal, qVersion
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from shotseek import __version__
 from shotseek.ui import prefs as prefs_mod
+from shotseek.ui.bench_tab import BenchTab
 from shotseek.ui.browse_tab import BrowseTab
 from shotseek.ui.captions_tab import CaptionsTab
 from shotseek.ui.library_tab import LibraryTab
@@ -32,7 +33,7 @@ TABS = (  # name, placeholder text (empty: the tab is built)
     ("Browse", ""),
     ("Library", ""),
     ("Captions", ""),
-    ("Bench", "Your own test queries and A/B comparisons. Arrives with M7."),
+    ("Bench", ""),
     ("Settings", ""),
 )
 TAB_TIPS = {
@@ -40,7 +41,7 @@ TAB_TIPS = {
     "Browse": "Every shot of a collection in a table, with its tags and caption",
     "Library": "Add folders of clips, choose what's included, sync and clean",
     "Captions": "Export keyframes for a vision model, import its captions",
-    "Bench": "Measure and compare search quality on your own queries (M7)",
+    "Bench": "Measure search quality and compare settings (Dev mode)",
     "Settings": "Appearance, shotseek's settings, model files, where things are",
 }
 
@@ -97,6 +98,17 @@ class PageTabs(QWidget):
     def tab_tooltip(self, index: int) -> str:
         return self.bar.tabToolTip(index)
 
+    def set_tab_visible(self, index: int, visible: bool) -> None:
+        if self.bar.isTabVisible(index) == visible:
+            return  # re-showing a shown tab makes Qt shrink the bar (Qt 6.12)
+        self.bar.setTabVisible(index, visible)
+        # Qt keeps the bar's old size otherwise, and squeezes it behind scroll arrows
+        self.bar.updateGeometry()
+        self.header_layout.invalidate()
+
+    def is_tab_visible(self, index: int) -> bool:
+        return self.bar.isTabVisible(index)
+
     def set_corner(self, widget: QWidget) -> None:
         self.header_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -135,7 +147,10 @@ class MainWindow(QMainWindow):
         self.library = LibraryTab(service)
         self.captions = CaptionsTab(service)
         self.settings = SettingsTab(service)
+        self.bench = BenchTab(service, prefs)
         self.settings.theme_chosen.connect(self.theme_chosen.emit)
+        self.settings.show_dev_mode(prefs.dev_mode)
+        self.settings.dev_mode_chosen.connect(self.set_dev_mode)
         self.settings.show_player(prefs.player)
         self.settings.player_chosen.connect(
             lambda choice: setattr(prefs, "player", choice)
@@ -149,6 +164,7 @@ class MainWindow(QMainWindow):
             "Browse": self.browse,
             "Library": self.library,
             "Captions": self.captions,
+            "Bench": self.bench,
             "Settings": self.settings,
         }
         for name, text in TABS:
@@ -159,6 +175,8 @@ class MainWindow(QMainWindow):
             page.setObjectName(f"tab_{name.lower()}")
             self.tabs.addTab(page, name, TAB_TIPS.get(name, ""))
         self.setCentralWidget(self.tabs)
+        self.bench_index = [n for n, _ in TABS].index("Bench")
+        self.tabs.set_tab_visible(self.bench_index, prefs.dev_mode)
 
         self.theme_button = QToolButton()
         self.theme_button.setObjectName("theme")
@@ -185,8 +203,24 @@ class MainWindow(QMainWindow):
             QShortcut(
                 QKeySequence(f"Ctrl+{i + 1}"),
                 self,
-                activated=lambda i=i: self.tabs.setCurrentIndex(i),
+                activated=lambda i=i: self.go_to_tab(i),
             )
+
+    def go_to_tab(self, index: int) -> None:
+        """Switch tabs (a hidden tab, i.e. Bench without Dev mode, is skipped)."""
+        if self.tabs.is_tab_visible(index):
+            self.tabs.setCurrentIndex(index)
+
+    def set_dev_mode(self, on: bool) -> None:
+        """Show or hide the Bench tab and the 👍/👎 buttons; remembered in prefs."""
+        self.prefs.dev_mode = on
+        if not on and self.tabs.currentIndex() == self.bench_index:
+            self.tabs.setCurrentIndex(0)
+        self.tabs.set_tab_visible(self.bench_index, on)
+        self.search.set_dev_mode(on)
+        self.settings.show_dev_mode(on)
+        if on:
+            self.bench.reload_runs()
 
     def show_theme(self, mode: str) -> None:
         """Tick the current theme in the menu and on the Settings tab."""
@@ -201,7 +235,9 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(QByteArray(self.prefs.geometry))
         if self.prefs.window_state:
             self.restoreState(QByteArray(self.prefs.window_state))
-        if 0 <= self.prefs.tab < self.tabs.count():
+        if 0 <= self.prefs.tab < self.tabs.count() and self.tabs.is_tab_visible(
+            self.prefs.tab
+        ):
             self.tabs.setCurrentIndex(self.prefs.tab)
 
     def remember_layout(self) -> None:
@@ -214,7 +250,13 @@ class MainWindow(QMainWindow):
         """Stop every tab's background work and jobs; True if all stopped in time."""
         results = [
             tab.shutdown(timeout_ms)
-            for tab in (self.library, self.captions, self.browse, self.search)
+            for tab in (
+                self.library,
+                self.captions,
+                self.browse,
+                self.search,
+                self.bench,
+            )
         ]
         return all(results)
 
@@ -223,6 +265,7 @@ class MainWindow(QMainWindow):
         self.search.reload_collections()
         self.browse.reload_collections()
         self.captions.reload_collections()
+        self.bench.reload_collections()
 
     def _open_in_search(self, collection: str, clip_path: str, shot: int) -> None:
         self.tabs.setCurrentIndex(0)

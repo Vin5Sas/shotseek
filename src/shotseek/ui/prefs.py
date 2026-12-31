@@ -18,6 +18,8 @@ from shotseek import config, history
 THEMES = ("dark", "light", "system")
 THUMB_BUDGETS_MB = (32, 2048)  # allowed range for the thumbnail memory limit
 TOP_RANGE = (5, 500)
+BENCH_IMAGES_RANGE = (0, 2000)
+MAX_PATH_CHARS = 1024
 FILE_NAME = "ui.json"
 MAX_FILE_BYTES = 64 * 1024
 MAX_HISTORY = 20
@@ -44,6 +46,12 @@ class Prefs:
     group_by_collection: bool = False  # Search: one section per collection
     one_per_clip: bool = False  # Search: show each clip's best shot only
     player: str = "auto"  # "auto", "system" or a player key (ui/player.py)
+    dev_mode: bool = False  # Bench tab and 👍/👎 on search results
+    bench_descriptions: str = ""  # last files used on the Bench tab
+    bench_titles: str = ""
+    bench_manifest: str = ""
+    bench_images: int = 40
+    bench_collections: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "Prefs":
@@ -90,6 +98,20 @@ class Prefs:
             prefs.one_per_clip = data["one_per_clip"]
         if data.get("player") in PLAYER_CHOICES:
             prefs.player = data["player"]
+        if isinstance(data.get("dev_mode"), bool):
+            prefs.dev_mode = data["dev_mode"]
+        for key in ("bench_descriptions", "bench_titles", "bench_manifest"):
+            value = data.get(key)
+            if isinstance(value, str) and len(value) <= MAX_PATH_CHARS:
+                setattr(prefs, key, value)
+        prefs.bench_images = _int(
+            data.get("bench_images"), *BENCH_IMAGES_RANGE, prefs.bench_images
+        )
+        bench_names = data.get("bench_collections")
+        if isinstance(bench_names, list) and len(bench_names) <= 100:
+            prefs.bench_collections = [
+                n for n in bench_names if isinstance(n, str) and 0 < len(n) <= 64
+            ]
         limit = data.get("history_limit")
         if (
             isinstance(limit, int)
@@ -113,6 +135,12 @@ class Prefs:
             "group_by_collection": self.group_by_collection,
             "one_per_clip": self.one_per_clip,
             "player": self.player,
+            "dev_mode": self.dev_mode,
+            "bench_descriptions": self.bench_descriptions,
+            "bench_titles": self.bench_titles,
+            "bench_manifest": self.bench_manifest,
+            "bench_images": self.bench_images,
+            "bench_collections": self.bench_collections,
         }
         file = path()
         file.parent.mkdir(parents=True, exist_ok=True)

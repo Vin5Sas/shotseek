@@ -297,3 +297,98 @@ def test_bench_commands(library, tmp_path):
         ["bench", "run", "--collection", "raw", "--titles", str(titles), "--no-save"],
     )
     assert unsaved.exit_code == 0 and "saved:" not in unsaved.output
+
+
+def test_group_questions_from_shared_title_words(library, tmp_path):
+    titles = tmp_path / "titles.csv"
+    titles.write_text(
+        "file,title\n"
+        "beach.mp4,sunny beach with water\n"
+        "harbour.mp4,harbour water and boats\n"
+        "snow.mp4,snowy forest\n"
+        "forest.mp4,green forests in a close up video\n"
+        "desert.mp4,christmas desert\n"
+        "city.mp4,christmas city\n",
+        encoding="utf-8",
+    )
+    record = testbench.run(_settings(titles=titles))
+    groups = record["groups"]
+    by_word = {g["query"]: g["clips"] for g in groups["groups"]}
+    # forests -> forest (singular); christmas stays whole; "close", "video" are stop words
+    assert by_word == {"water": 2, "forest": 2, "christmas": 2}
+    assert groups["questions"] == 3
+    assert 0.0 <= groups["map"] <= 1.0 and 0.0 <= groups["top5"] <= 1.0
+    assert any("group questions" in line for line in testbench.summary_lines(record))
+
+
+def test_group_questions_skip_words_naming_too_many_clips():
+    qs = [
+        testbench.Question(f"red thing {i}", frozenset({("c", str(i))}), "titles")
+        for i in range(10)
+    ]
+    # "red" and "thing" name all 10 of 10 clips: more than the 20% limit
+    assert testbench.group_questions(qs, corpus_size=10) == []
+    assert len(testbench.group_questions(qs, corpus_size=100)) == 2
+
+
+def test_compare_warns_when_runs_are_not_comparable():
+    def record(clips, sha, r1, note):
+        return {
+            "created": "2026-12-31T10:00:00",
+            "settings": {
+                "variant": "clip-b32",
+                "collections": ["raw"],
+                "templates": True,
+                "note": note,
+            },
+            "clips": clips,
+            "inputs": [{"source": "titles", "sha256": sha}],
+            "sources": [
+                {
+                    "source": "titles",
+                    "recall": {"1": r1, "5": 0.9, "10": 1.0},
+                    "mrr": r1,
+                }
+            ],
+            "groups": {"map": 0.5, "top5": 0.6},
+            "images": None,
+            "judgments": None,
+        }
+
+    same = list(
+        testbench.compare_lines(record(10, "x", 0.5, "a"), record(10, "x", 0.75, "b"))
+    )
+    assert not any("!" in line for line in same)
+    titles_line = next(line for line in same if line.strip().startswith("titles"))
+    assert "+0.25" in titles_line
+    assert any("group questions mAP" in line for line in same)
+    differ = list(
+        testbench.compare_lines(record(10, "x", 0.5, "a"), record(12, "y", 0.5, "b"))
+    )
+    assert any("different clips" in line for line in differ)
+    assert any("different question files" in line for line in differ)
+
+
+def test_delete_run_only_deletes_run_files_in_the_runs_folder(library):
+    path = testbench.save_run({"settings": {"variant": "clip-b32"}, "sources": []})
+    for bad in ("../judgments.jsonl", "notes.txt", "x/../../y.json"):
+        with pytest.raises(testbench.BenchError, match="not a run file name"):
+            testbench.delete_run(bad)
+    testbench.delete_run(path.name)
+    assert not path.exists()
+    with pytest.raises(testbench.BenchError, match="no saved run"):
+        testbench.delete_run(path.name)
+
+
+def test_bench_compare_command(library, tmp_path):
+    runner = CliRunner()
+    titles = tmp_path / "titles.csv"
+    titles.write_text("file,title\nbeach.mp4,beach\n", encoding="utf-8")
+    args = ["bench", "run", "--collection", "raw", "--titles", str(titles)]
+    assert runner.invoke(app, [*args, "--images", "0"]).exit_code == 0
+    assert runner.invoke(app, [*args, "--images", "0", "--no-templates"]).exit_code == 0
+    newer, older = (p.name for p in testbench.list_runs()[:2])
+    result = runner.invoke(app, ["bench", "compare", older, newer])
+    assert result.exit_code == 0, result.output
+    assert "templates differ" in result.output and "titles" in result.output
+    assert runner.invoke(app, ["bench", "compare", older, "../x.json"]).exit_code == 1

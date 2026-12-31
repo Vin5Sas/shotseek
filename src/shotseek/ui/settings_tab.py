@@ -17,6 +17,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -201,6 +202,7 @@ class SettingEditor:
 class SettingsTab(QWidget):
     theme_chosen = Signal(str)
     player_chosen = Signal(str)
+    dev_mode_chosen = Signal(bool)
     models_changed = Signal()
 
     def __init__(self, service, parent=None):
@@ -213,6 +215,7 @@ class SettingsTab(QWidget):
         self.body.setSpacing(14)
 
         self._build_appearance()
+        self._build_developer()
         self._build_settings()
         self._build_models()
         self._build_files()
@@ -276,6 +279,28 @@ class SettingsTab(QWidget):
         line.addWidget(self.player_choice)
         line.addWidget(self.player_note, 1)
         inner.addLayout(line)
+
+    def _build_developer(self) -> None:
+        inner = self._card(
+            "DEVELOPER",
+            "For whoever sets shotseek up: measuring search quality. Everyday searching "
+            "never needs it.",
+        )
+        self.dev_mode = QCheckBox(
+            "Dev mode: show the Bench tab, and 👍/👎 on search results"
+        )
+        self.dev_mode.setToolTip(
+            "Bench measures how well search finds the right clips and keeps every run. "
+            "👍/👎 on a result records whether it's a right answer for your words; the "
+            "Bench re-asks those searches to see if a change helped. Off by default."
+        )
+        self.dev_mode.toggled.connect(lambda on: self.dev_mode_chosen.emit(on))
+        inner.addWidget(self.dev_mode)
+
+    def show_dev_mode(self, on: bool) -> None:
+        self.dev_mode.blockSignals(True)
+        self.dev_mode.setChecked(on)
+        self.dev_mode.blockSignals(False)
 
     def show_player(self, choice: str) -> None:
         self.player_choice.blockSignals(True)
