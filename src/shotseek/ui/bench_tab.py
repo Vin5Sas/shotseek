@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -221,6 +222,11 @@ class BenchTab(QWidget):
         self.delete_button = QPushButton("Delete selected…")
         self.delete_button.setToolTip("Delete the selected saved runs (asks first)")
         self.delete_button.clicked.connect(lambda: self.delete_selected())
+        self.help_button = QPushButton("How to read this")
+        self.help_button.setToolTip(
+            "What each number means, and how to compare two runs fairly"
+        )
+        self.help_button.clicked.connect(lambda: self.show_help())
         self.folder_button = QPushButton("Show runs folder")
         self.folder_button.setToolTip("Open data/bench/runs in your file browser")
         self.folder_button.clicked.connect(lambda: self._show_folder())
@@ -238,6 +244,7 @@ class BenchTab(QWidget):
         for b in (self.compare_button, self.delete_button, self.folder_button):
             buttons.addWidget(b)
         buttons.addStretch(1)
+        buttons.addWidget(self.help_button)
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.table)
         split.addWidget(self.report)
@@ -491,6 +498,24 @@ class BenchTab(QWidget):
                 QMessageBox.warning(self, "Delete runs", str(exc))
                 break
         self.reload_runs()
+
+    def show_help(self) -> QDialog:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("How to read a Bench report")
+        text = QPlainTextEdit(testbench.HOW_TO_READ)
+        text.setReadOnly(True)
+        text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        text.setToolTip("The Bench guide (also in docs/bench.md)")
+        close = QPushButton("Close")
+        close.setToolTip("Close the guide")
+        close.clicked.connect(lambda: dialog.accept())
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(text, 1)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.resize(720, 640)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        return dialog
 
     def _show_folder(self) -> None:
         folder = testbench.runs_dir()

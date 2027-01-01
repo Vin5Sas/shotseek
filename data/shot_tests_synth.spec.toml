@@ -38,3 +38,31 @@ segments = [
   { clip = "pexels_6281193.mp4", start = 4.0, duration = 3.0, transition = "fade", transition_duration = 0.96 },      # dough
   { clip = "pexels_4253724.mp4", start = 20.0, duration = 3.0, transition = "dissolve", transition_duration = 0.48 }, # burger
 ]
+
+# Effects that must NOT become cuts (M7): camera flashes, a strobe, old-film flicker,
+# beacon-like pulses and a speed-up, mixed with real hard cuts (one of them between
+# two look-alike bonfires, which must still be found).
+[[sequence]]
+name = "effects_and_cuts"
+segments = [
+  { clip = "pexels_6803584.mp4", start = 5.0, duration = 3.0, effect = "flash" },                 # office, camera flashes
+  { clip = "pexels_7297316.mp4", start = 2.0, duration = 2.4 },                                    # dog close-up
+  { clip = "pexels_10896250.mp4", start = 1.0, duration = 2.4, effect = "strobe" },               # bonfire, strobe
+  { clip = "pexels_32271707.mp4", start = 3.0, duration = 2.4 },                                   # bonfire (look-alike cut)
+  { clip = "pexels_31485217.mp4", start = 0.0, duration = 2.0, effect = "speedup", speed = 3 },   # crowded market, 3x speed
+  { clip = "pexels_14536359.mp4", start = 10.0, duration = 2.4, effect = "flicker" },             # snowy forest, film flicker
+  { clip = "pexels_35548231.mp4", start = 5.0, duration = 3.0, effect = "pulse" },                # snowy forest, beacon pulses
+]
+
+# One continuous shot each: every cut found here is a false one.
+[[sequence]]
+name = "one_shot_strobe"
+segments = [
+  { clip = "pexels_28991474.mp4", start = 2.0, duration = 4.0, effect = "strobe" },  # night city, strobe
+]
+
+[[sequence]]
+name = "one_shot_timelapse"
+segments = [
+  { clip = "pexels_31485217.mp4", start = 0.0, duration = 1.0, effect = "speedup", speed = 7 },  # crowded market, 7x speed
+]

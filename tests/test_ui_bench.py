@@ -311,3 +311,15 @@ def test_judgment_count_refreshes_when_the_bench_tab_opens(qapp, library):
         assert window.bench.judgment_count.text().startswith("1 ")
     finally:
         _close(window)
+
+
+def test_how_to_read_opens_the_guide(qapp, library):
+    tab = BenchTab(Service(), Prefs())
+    try:
+        dialog = tab.show_help()
+        texts = [w for w in dialog.findChildren(type(tab.report))]
+        assert texts and "R@1" in texts[0].toPlainText()
+        dialog.close()
+    finally:
+        tab.shutdown(2000)
+        tab.deleteLater()

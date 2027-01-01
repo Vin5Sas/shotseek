@@ -35,6 +35,7 @@ from shotseek import (
     query,
     scan,
     searching,
+    shotcheck,
     shots,
     store,
     synth,
@@ -359,6 +360,44 @@ def init_schema(
     )
 
 
+@app.command(name="shot-check")
+def shot_check_cmd(
+    single: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--single",
+            help="Folder of one-shot clips (repeatable; every cut found there is false). "
+            "Default: <data>/shot_tests/single and the raw clips folder.",
+        ),
+    ] = None,
+    compare: Annotated[
+        bool,
+        typer.Option(
+            "--compare/--no-compare",
+            help="Also run with the cut check off (as before M7) and compare.",
+        ),
+    ] = True,
+    details: Annotated[
+        bool, typer.Option("--details", help="List every test with misses or drops.")
+    ] = False,
+) -> None:
+    """Check shot detection on footage with known answers: real cuts must be found,
+    and flashes, flicker or timelapses must not become cuts."""
+    tests = shotcheck.load_tests(single)
+    if not tests:
+        log.error(
+            "no test footage: run 'shotseek make-shot-tests', or pass --single FOLDER"
+        )
+        raise typer.Exit(code=1)
+    result = shotcheck.run_check(
+        tests, compare=compare, on_progress=lambda m: typer.echo(m, err=True)
+    )
+    for line in shotcheck.report_lines(result, details):
+        typer.echo(line)
+    if shotcheck.lost_cuts(result):
+        raise typer.Exit(code=2)
+
+
 @app.command(name="shots")
 def shots_cmd(
     media_dir: Annotated[
@@ -379,6 +418,13 @@ def shots_cmd(
         typer.Option(
             "--detect-fades",
             help="Also detect dips to black (false cuts in dark scenes).",
+        ),
+    ] = False,
+    no_cut_check: Annotated[
+        bool,
+        typer.Option(
+            "--no-cut-check",
+            help="Keep every detected cut (skip the flash/flicker/timelapse check).",
         ),
     ] = False,
     save_keyframes: Annotated[
@@ -413,7 +459,10 @@ def shots_cmd(
         log.warning("no videos found in %s", media_dir)
         return
     settings = shots.ShotSettings(
-        adaptive_threshold=threshold, min_shot_s=min_shot, detect_fades=detect_fades
+        adaptive_threshold=threshold,
+        min_shot_s=min_shot,
+        detect_fades=detect_fades,
+        verify_cuts=not no_cut_check,
     )
     t0 = time.time()
     n_shots = n_keys = 0
@@ -492,6 +541,13 @@ def ingest_cmd(
             help="Also detect dips to black (false cuts in dark scenes).",
         ),
     ] = False,
+    no_cut_check: Annotated[
+        bool,
+        typer.Option(
+            "--no-cut-check",
+            help="Keep every detected cut (skip the flash/flicker/timelapse check).",
+        ),
+    ] = False,
     every: Annotated[
         float,
         typer.Option(
@@ -539,7 +595,10 @@ def ingest_cmd(
     out_dir = config.INGEST_DIR / name
     settings = ingest.IngestSettings(
         detection=shots.ShotSettings(
-            adaptive_threshold=threshold, min_shot_s=min_shot, detect_fades=detect_fades
+            adaptive_threshold=threshold,
+            min_shot_s=min_shot,
+            detect_fades=detect_fades,
+            verify_cuts=not no_cut_check,
         ),
         keyframe_every_s=every,
         keyframe_short_side=keyframe_size,

@@ -55,7 +55,10 @@ Results are counted per clip (a clip's best shot stands for it), like the app's
 - **MRR** (mean reciprocal rank): the average of 1/position: 1st = 1, 2nd = 0.5,
   3rd = 0.33, never found = 0. One number that rewards finding the clip early.
 - **group questions**: words shared by several titles ("butterfly", "jewelry") become
-  questions with several right answers: every clip whose title has the word. Scored
+  questions with several right answers: every clip whose title has the word. When a
+  word only ever appears in the same two-word phrase ("prayer flags"), the phrase is
+  the question; words naming a setting rather than a subject (window, sunlight,
+  holding...) are left out. Scored
   with **mAP** (mean average precision): for each group, the precision at the
   position of every right clip, averaged. It rewards putting *all* the right clips
   near the top, which single-answer questions can't measure. Vague words (video,
@@ -68,6 +71,28 @@ Results are counted per clip (a clip's best shot stands for it), like the app's
   The copies live in a temporary folder and are deleted straight away.
 - **your judgments**: every query you judged is run again: how many of your 👍 clips
   are still in the top 10, and how many 👎 clips are.
+
+## The verdict
+
+Every report starts with **What this run says**: the findings in plain words (how
+often the right clip comes first, what kind of misses they are, how well whole
+groups are found, your 👍/👎, robustness), with a caution where a source flatters
+the scores. The app's **How to read this** button explains every number.
+
+When two runs are compared, each measure gets a label:
+
+- **better** or **worse**: the change holds when the same questions are drawn at
+  random, with replacement, 2000 times (a *paired bootstrap*): the middle 95% of
+  those averages lies entirely on one side of zero;
+- **no real difference**: it could be chance (with 100 questions, one question is
+  worth 1%);
+- **too few to tell**: under 10 shared questions.
+
+Questions are paired by their wording and where they came from, so only questions
+both runs asked count. The **Overall** line sums up: BETTER (adopt it), WORSE (keep
+the old), MIXED (decide by what matters most for your footage) or NO REAL
+DIFFERENCE (keep the faster or simpler setting). Runs saved before per-question
+results were kept are compared without the noise test, and the report says so.
 
 ## Commands
 
@@ -100,7 +125,8 @@ Options: `--model` / `--crop` (default: what the first collection was indexed wi
 image check), `--no-judgments`, `--no-templates`, `--misses N`, `--note TEXT`,
 `--no-save`.
 
-Every collection of a run must be indexed with the same model and crop.
+Every collection of a run must be indexed with the same model and crop. The order
+collections are given in doesn't matter.
 
 ## Saved runs
 

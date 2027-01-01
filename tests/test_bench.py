@@ -227,7 +227,12 @@ def test_judged_queries_are_rerun(library, monkeypatch):
     testbench.add_judgment(J("desert", "raw", "beach", "beach.mp4", "down"))
     monkeypatch.setattr(testbench, "JUDGE_TOP", 1)
     record = testbench.run(_settings())
-    assert record["judgments"] == {
+    judged = dict(record["judgments"])
+    assert judged.pop("items") == [
+        ["desert|raw|beach|down", 1],  # 1 = as it should be: out of the top 1
+        ["desert|stock|desert|up", 1],
+    ]
+    assert judged == {
         "queries": 1,
         "liked": 1,
         "liked_in_top10": 1.0,
@@ -328,7 +333,10 @@ def test_group_questions_skip_words_naming_too_many_clips():
     ]
     # "red" and "thing" name all 10 of 10 clips: more than the 20% limit
     assert testbench.group_questions(qs, corpus_size=10) == []
-    assert len(testbench.group_questions(qs, corpus_size=100)) == 2
+    # in a bigger library they're one question: the two words always come together
+    assert [q.text for q in testbench.group_questions(qs, corpus_size=100)] == [
+        "red thing"
+    ]
 
 
 def test_compare_warns_when_runs_are_not_comparable():
@@ -392,3 +400,119 @@ def test_bench_compare_command(library, tmp_path):
     assert result.exit_code == 0, result.output
     assert "templates differ" in result.output and "titles" in result.output
     assert runner.invoke(app, ["bench", "compare", older, "../x.json"]).exit_code == 1
+
+
+def test_group_questions_use_the_phrase_a_word_always_comes_in():
+    def q(text, clip):
+        return testbench.Question(text, frozenset({("c", clip)}), "titles")
+
+    titles = [
+        q("colorful tibetan prayer flags on hillside", "1"),
+        q("colorful prayer flags fluttering", "2"),
+        q("cozy cup by the window", "3"),
+        q("jewelries on the display window", "4"),
+        q("butterfly on flower", "5"),
+        q("butterfly in garden", "6"),
+    ]
+    texts = [g.text for g in testbench.group_questions(titles, corpus_size=100)]
+    assert "prayer flag" in texts and "prayer" not in texts and "flag" not in texts
+    assert "window" not in texts  # setting, not subject
+    assert "butterfly" in texts  # comes in different phrases: the word itself
+
+
+def test_collection_order_does_not_change_a_run(library, tmp_path):
+    titles = tmp_path / "titles.csv"
+    titles.write_text("file,title\nbeach.mp4,beach\ndesert.mp4,desert\n", "utf-8")
+    one = testbench.run(_settings(collections=["raw", "stock"], titles=titles))
+    two = testbench.run(_settings(collections=["stock", "raw"], titles=titles))
+    assert one["settings"]["collections"] == two["settings"]["collections"]
+    assert one["sources"] == two["sources"]
+    assert not any("!" in line for line in testbench.compare_lines(one, two))
+
+
+def test_a_run_explains_itself_in_words(library, tmp_path):
+    titles = tmp_path / "titles.csv"
+    titles.write_text(
+        "file,title\nbeach.mp4,beach\nharbour.mp4,harbour\nsnow.mp4,forest\n", "utf-8"
+    )
+    record = testbench.run(_settings(titles=titles))
+    lines = list(testbench.summary_lines(record))
+    assert lines[0] == "What this run says"
+    said = " ".join(testbench.verdict_lines(record))
+    assert "Puts the right clip first for" in said
+    assert "of 3 questions" in said
+
+
+def test_paired_change_separates_real_changes_from_noise():
+    old = [0.5] * 40
+    assert testbench.paired_change(old, [1.0] * 40)["verdict"] == "better"
+    assert testbench.paired_change(old, [0.0] * 40)["verdict"] == "worse"
+    assert testbench.paired_change(old, old)["verdict"] == "same"
+    noisy = [0.5 + (0.3 if i % 2 else -0.3) for i in range(40)]
+    assert testbench.paired_change(old, noisy)["verdict"] == "no real difference"
+    assert testbench.paired_change(old[:5], old[:5])["verdict"] == "too few to tell"
+
+
+def _record(ranks, note, seconds=1.0, ap=0.5):
+    return {
+        "created": "2027-01-01T10:00:00",
+        "seconds": seconds,
+        "settings": {
+            "variant": "clip-b32",
+            "collections": ["raw"],
+            "templates": True,
+            "note": note,
+        },
+        "clips": 50,
+        "inputs": [{"source": "titles", "sha256": "x"}],
+        "sources": [
+            {
+                "source": "titles",
+                "questions": len(ranks),
+                "recall": {"1": 0.5, "5": 0.9, "10": 1.0},
+                "mrr": 0.5,
+                "misses": [],
+                "items": [[f"row {i}", f"q{i}", r] for i, r in enumerate(ranks)],
+            }
+        ],
+        "groups": {
+            "map": ap,
+            "top5": 0.5,
+            "groups": [{"query": f"g{i}", "ap": ap, "clips": 2} for i in range(12)],
+        },
+        "images": None,
+        "judgments": None,
+    }
+
+
+def test_compare_gives_an_overall_verdict():
+    a = _record([2] * 30, "A")
+    better = _record([1] * 30, "B", ap=0.8)
+    lines = list(testbench.compare_lines(a, better))
+    assert any("Overall: B is BETTER" in x for x in lines)
+    assert any("titles: B is better" in x for x in lines)
+    worse = _record([5] * 30, "B")
+    assert any("Overall: B is WORSE" in x for x in testbench.compare_lines(a, worse))
+    mixed = _record([1] * 30, "B", ap=0.1)
+    assert any("Overall: MIXED" in x for x in testbench.compare_lines(a, mixed))
+    same = _record([2] * 30, "B", seconds=0.5)
+    text = "\n".join(testbench.compare_lines(a, same))
+    assert "NO REAL DIFFERENCE" in text and "B 0.5 s" in text
+
+
+def test_compare_without_per_question_results_says_so():
+    a, b = _record([2] * 30, "A"), _record([1] * 30, "B")
+    for r in (a, b):
+        del r["sources"][0]["items"]
+        r["groups"] = None
+    assert "No noise test" in " ".join(testbench.compare_lines(a, b))
+
+
+def test_compare_names_the_measures_it_could_not_test():
+    a, b = _record([2] * 30, "A"), _record([2] * 30, "B")
+    del a["sources"][0]["items"]  # A was saved before per-question results
+    text = "\n".join(testbench.compare_lines(a, b))
+    assert "Based on 1 of 2 measures" in text
+    assert (
+        "not tested (a run saved before per-question results were kept): titles" in text
+    )

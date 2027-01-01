@@ -37,6 +37,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 import random
@@ -82,7 +83,9 @@ GROUP_STOPWORDS = frozenset(
     abstract intricate traditional fresh cozy bright sparkling modern futuristic
     detail details style creative project projects outdoor outdoors indoor nature
     life time lapse aerial drone pov high angle low wide slow day night morning
-    s two three one using bustling""".split()  # noqa: SIM905 (easier to read and extend as text)
+    s two three one using bustling
+    holding floating swaying putting perched pollinating emerging scattered
+    sunlight light window ceiling table wall board""".split()  # noqa: SIM905 (easier to read and extend as text)
 )
 VERDICTS = ("up", "down")
 RUN_NAME_RE = re.compile(r"^[0-9]{8}-[0-9]{6}_[a-z0-9._-]{1,60}(_[0-9]{1,3})?\.json$")
@@ -432,15 +435,19 @@ class SourceResult:
     recall: dict[str, float]  # "1", "5", "10" -> share
     mrr: float
     misses: list[dict]  # questions whose right clip was not first
+    items: list[list] = field(default_factory=list)  # [ref, query, rank]: pairs runs
 
 
-def _score(source: str, ranks: list[int | None], misses: list[dict]) -> SourceResult:
+def _score(
+    source: str, ranks: list[int | None], misses: list[dict], items: list[list]
+) -> SourceResult:
     return SourceResult(
         source,
         len(ranks),
         {str(k): round(evaluate.recall_at_k(ranks, k), 4) for k in RECALL_AT},
         round(evaluate.mean_reciprocal_rank(ranks), 4),
         misses,
+        items,
     )
 
 
@@ -451,6 +458,7 @@ def measure_questions(
     phrasing check), keyed by the question's ref and source."""
     ranks: dict[str, list[int | None]] = {}
     misses: dict[str, list[dict]] = {}
+    items: dict[str, list[list]] = {}
     tops: dict[str, list[ClipKey]] = {}
     for q, vector in zip(questions, vectors, strict=True):
         ranked = rank_clips(corpus, vector)
@@ -459,6 +467,7 @@ def measure_questions(
             None,
         )
         ranks.setdefault(q.source, []).append(rank)
+        items.setdefault(q.source, []).append([q.ref, q.text, rank])
         tops[f"{q.source}|{q.ref}"] = [k for k, _ in ranked[:AGREE_TOP]]
         if rank != 1:
             first = ranked[0][0] if ranked else None
@@ -472,7 +481,7 @@ def measure_questions(
                 }
             )
     results = [
-        _score(source, ranks[source], misses.get(source, []))
+        _score(source, ranks[source], misses.get(source, []), items[source])
         for source in sorted(ranks)
     ]
     return results, tops
@@ -539,6 +548,7 @@ def image_robustness(
                 pool.append(((c.name, cid), image))
     if not pool:
         return None
+    pool.sort(key=lambda item: (item[0], str(item[1])))  # same sample in any order
     chosen = random.Random(seed).sample(pool, min(samples, len(pool)))
     results: dict[str, dict] = {}
     with tempfile.TemporaryDirectory(prefix="shotseek-bench-") as tmp:
@@ -558,7 +568,9 @@ def image_robustness(
                 continue
             vectors, ok = embedder.encode_images(paths)
             ranks: list[int | None] = []
+            frames: list[str] = []
             for row, i in enumerate(ok):
+                frames.append(f"{owners[i][0]}|{owners[i][1]}|{chosen[i][1].name}")
                 ranked = rank_clips(corpus, vectors[row])
                 ranks.append(
                     next(
@@ -570,6 +582,7 @@ def image_robustness(
                 "images": len(ranks),
                 "recall_1": round(evaluate.recall_at_k(ranks, 1), 4),
                 "recall_5": round(evaluate.recall_at_k(ranks, 5), 4),
+                "items": [[f, r] for f, r in zip(frames, ranks, strict=True)],
             }
     return {"samples": len(chosen), "edits": results} if results else None
 
@@ -591,21 +604,26 @@ def judged_results(
     texts = sorted(by_query)
     vectors = query.embed_texts(embedder, texts, templates)
     up_total = up_top = down_total = down_top = 0
+    items: list[list] = []
     for text, vector in zip(texts, vectors, strict=True):
         top = {k for k, _ in rank_clips(corpus, vector)[:JUDGE_TOP]}
-        for key, verdict in by_query[text].items():
+        for key, verdict in sorted(by_query[text].items()):
+            inside = key in top
             if verdict == "up":
                 up_total += 1
-                up_top += key in top
+                up_top += inside
             else:
                 down_total += 1
-                down_top += key in top
+                down_top += inside
+            good = inside if verdict == "up" else not inside
+            items.append([f"{text}|{key[0]}|{key[1]}|{verdict}", int(good)])
     return {
         "queries": len(texts),
         "liked": up_total,
         "liked_in_top10": round(up_top / up_total, 4) if up_total else None,
         "disliked": down_total,
         "disliked_in_top10": round(down_top / down_total, 4) if down_total else None,
+        "items": items,
     }
 
 
@@ -617,18 +635,39 @@ def _singular(word: str) -> str:
 def group_questions(
     title_questions: list[Question], corpus_size: int
 ) -> list[Question]:
-    """Words shared by several titles, each a question with all those clips right."""
+    """Words shared by several titles, each a question with all those clips right.
+
+    When a word only ever appears as part of the same two-word phrase in those titles
+    ("prayer" in "prayer flags"), the phrase is the question: searched alone, the word
+    would mean something else. Words describing position, light or a setting rather
+    than a subject (window, holding, sunlight...) are left out."""
     clips_by_word: dict[str, set] = {}
+    clips_by_pair: dict[str, set] = {}
     for q in title_questions:
-        words = {_singular(w) for w in WORD_RE.findall(q.text.lower())}
-        for word in words - GROUP_STOPWORDS:
-            if len(word) > 2:
-                clips_by_word.setdefault(word, set()).update(q.targets)
+        words = [_singular(w) for w in WORD_RE.findall(q.text.lower())]
+        usable = [w if len(w) > 2 and w not in GROUP_STOPWORDS else None for w in words]
+        for word in {w for w in usable if w}:
+            clips_by_word.setdefault(word, set()).update(q.targets)
+        for a, b in itertools.pairwise(usable):
+            if a and b:
+                clips_by_pair.setdefault(f"{a} {b}", set()).update(q.targets)
     limit = max(GROUP_MIN, int(corpus_size * GROUP_MAX_SHARE))
+    chosen: dict[str, set] = {}
+    for word, clips in sorted(clips_by_word.items()):
+        if not GROUP_MIN <= len(clips) <= limit:
+            continue
+        phrase = next(
+            (
+                pair
+                for pair, pair_clips in sorted(clips_by_pair.items())
+                if word in pair.split() and pair_clips == clips
+            ),
+            word,
+        )
+        chosen.setdefault(phrase, clips)
     return [
-        Question(word, frozenset(clips), "title_groups", f"{len(clips)} clips")
-        for word, clips in sorted(clips_by_word.items())
-        if GROUP_MIN <= len(clips) <= limit
+        Question(text, frozenset(clips), "title_groups", f"{len(clips)} clips")
+        for text, clips in sorted(chosen.items())
     ]
 
 
@@ -672,7 +711,9 @@ def compare_lines(a: dict, b: dict) -> Iterable[str]:
     files_a = {(i["source"], i["sha256"]) for i in a.get("inputs", [])}
     files_b = {(i["source"], i["sha256"]) for i in b.get("inputs", [])}
     warnings = []
-    if a.get("clips") != b.get("clips") or sa["collections"] != sb["collections"]:
+    if a.get("clips") != b.get("clips") or set(sa["collections"]) != set(
+        sb["collections"]
+    ):
         warnings.append(
             f"different clips ({a.get('clips')} vs {b.get('clips')}): scores don't "
             "compare directly"
@@ -683,6 +724,8 @@ def compare_lines(a: dict, b: dict) -> Iterable[str]:
         warnings.append("prompt templates differ (this may be the point of the test)")
     for w in warnings:
         yield f"  ! {w}"
+    yield ""
+    yield from compare_verdict(a, b)
 
     def delta(x, y, digits=2):
         if x is None or y is None:
@@ -724,6 +767,335 @@ def compare_lines(a: dict, b: dict) -> Iterable[str]:
         yield "  👎 in top 10:  " + delta(
             ja and ja["disliked_in_top10"], jb and jb["disliked_in_top10"]
         )
+
+
+# --- the verdict, in words ---------------------------------------------------------------
+
+DESCRIPTION_SOURCES = {"desc_short", "desc_specific", "desc_full"}
+SOURCE_NAMES = {
+    "desc_short": "short descriptions",
+    "desc_specific": "specific descriptions",
+    "desc_full": "full descriptions",
+    "titles": "titles",
+    "manifest": "your descriptions",
+}
+RESAMPLES = 2000  # how many reshuffles the noise test makes
+MIN_PAIRED = 10  # fewer paired questions than this: too few to tell
+
+
+def _often(share: float) -> str:
+    if share >= 0.97:
+        return "almost always"
+    if share >= 0.85:
+        return "usually"
+    if share >= 0.6:
+        return "more often than not"
+    if share >= 0.4:
+        return "about half the time"
+    return "rarely"
+
+
+def _pct(share: float) -> str:
+    return f"{share * 100:.0f}%"
+
+
+HOW_TO_READ = """\
+How to read a Bench report
+
+The Bench asks questions whose right answer is known, searches all the clips of the
+chosen collections, and notes where the right clip landed. Every other clip is a
+distractor, so more clips make each question harder.
+
+Start with "What this run says": the same findings in plain words.
+
+Where the questions come from
+  descriptions   written by a vision model from each shot's keyframe (short,
+                 specific and full). Easy for search: they describe the very frame
+                 it looks at, so expect high scores.
+  titles         written by people (e.g. a stock site's titles). Closer to real use.
+  your descriptions   your own descriptions of clips (the gold set).
+  group questions     a word several titles share ("butterfly"): every clip with it
+                 is a right answer. The hardest kind, and the most like real searching.
+  your 👍/👎      searches you judged on the Search tab, asked again.
+
+The numbers
+  R@1   share of questions whose right clip came first. 0.88 = 88 of 100.
+  R@5   ... in the first 5. R@10: in the first 10.
+  MRR   average of 1/position: 1st counts 1, 2nd 0.5, 3rd 0.33, not found 0.
+        One number that rewards finding the clip early.
+  mAP   for group questions: how near the top ALL the right clips are (1 = all of
+        them first, before any wrong clip).
+  👍 in the first 10   higher is better.   👎 in the first 10   lower is better.
+  images   darker, cropped and compressed copies of keyframes should still find
+        their own clip: robustness to picture quality.
+
+Comparing two runs (select two in the table)
+  Only change one thing between them (a model, a setting), and keep the same
+  collections and question files: the report warns when they differ.
+  Each measure is labelled better, worse or "no real difference". With 100
+  questions, one question is worth 1%, so small differences can be chance. The
+  Bench checks that by drawing the same questions at random thousands of times: a
+  change counts only if it holds in nearly all of those draws.
+  The Overall line sums it up: better (adopt it), worse (keep the old), mixed
+  (decide by what matters most to you) or no real difference (keep the faster or
+  simpler one).
+
+Fair testing
+  Tuning while looking at the same questions makes scores look better than real
+  use. Keep some searches you never look at while tuning, and try them once at the
+  end.
+"""
+
+
+def verdict_lines(record: dict) -> list[str]:
+    """What one run says, in plain words (the top of every report)."""
+    lines: list[str] = []
+    sources = record.get("sources") or []
+    total = sum(r["questions"] for r in sources)
+    if total:
+        r1 = sum(r["recall"]["1"] * r["questions"] for r in sources) / total
+        r5 = sum(r["recall"]["5"] * r["questions"] for r in sources) / total
+        lines.append(
+            f"Puts the right clip first for {_pct(r1)} of {total} questions, and in the "
+            f"first 5 for {_pct(r5)}."
+        )
+        misses = [m for r in sources for m in r["misses"]]
+        if misses:
+            near = sum(1 for m in misses if m["rank"] is not None and m["rank"] <= 3)
+            deep = sum(1 for m in misses if m["rank"] is None or m["rank"] > 10)
+            lines.append(
+                f"Of {len(misses)} misses, {near} have the right clip 2nd or 3rd: "
+                "often a look-alike won, so search had the subject right."
+                + (
+                    f" {deep} are beyond 10th: worth a look (they may be wrong "
+                    "questions, not wrong search)."
+                    if deep
+                    else ""
+                )
+            )
+        if {r["source"] for r in sources} & DESCRIPTION_SOURCES:
+            lines.append(
+                "Caution: model-written descriptions describe the very frames search "
+                "looks at, so they score higher than real use. Titles, your own "
+                "descriptions and your 👍/👎 are closer to real use."
+            )
+    g = record.get("groups")
+    if g:
+        hardest = ", ".join(r["query"] for r in g["groups"][:3])
+        lines.append(
+            f"Finding every clip of a kind (group questions): {_often(g['top5'])} "
+            f"({_pct(g['top5'])} of each group in the first 5, mAP {g['map']:.2f}). "
+            f"Hardest: {hardest}."
+        )
+    j = record.get("judgments")
+    if j and j.get("liked"):
+        lines.append(
+            f"Of the {j['liked']} clips you marked right, {_pct(j['liked_in_top10'])} "
+            f"are in the first 10."
+            + (
+                f" {_pct(j['disliked_in_top10'])} of the {j['disliked']} you marked "
+                "wrong are still there (it starts high, since you judged mostly top "
+                "results; lower is better when comparing runs)."
+                if j.get("disliked")
+                else ""
+            )
+        )
+    im = record.get("images")
+    if im and im.get("edits"):
+        worst_how, worst = min(im["edits"].items(), key=lambda kv: kv[1]["recall_1"])
+        best = min(v["recall_1"] for v in im["edits"].values())
+        if best >= 0.97:
+            lines.append(
+                "Edited keyframes (darker, cropped, compressed) still find their own "
+                "clip: search is robust to picture quality."
+            )
+        else:
+            lines.append(
+                f"Edited keyframes mostly still find their own clip; "
+                f"{worst_how.replace('_', ' ')} ones the least ({_pct(worst['recall_1'])})."
+            )
+    p = record.get("phrasing")
+    if p:
+        lines.append(
+            f"Short and detailed wordings of the same shot agree on the first clip "
+            f"{_pct(p['same_first'])} of the time."
+        )
+    return lines
+
+
+def paired_change(old: list[float], new: list[float], seed: int = 0) -> dict:
+    """Mean change new - old over paired items, with a 95% range from resampling:
+    the same questions drawn at random with replacement, RESAMPLES times. A change
+    counts as real only if that range doesn't include zero."""
+    diffs = np.asarray(new, dtype=float) - np.asarray(old, dtype=float)
+    if len(diffs) < MIN_PAIRED:
+        return {"n": len(diffs), "verdict": "too few to tell"}
+    if not diffs.any():
+        return {
+            "n": len(diffs),
+            "mean": 0.0,
+            "low": 0.0,
+            "high": 0.0,
+            "verdict": "same",
+        }
+    rng = np.random.default_rng(seed)
+    means = diffs[rng.integers(0, len(diffs), size=(RESAMPLES, len(diffs)))].mean(1)
+    low, high = (float(x) for x in np.percentile(means, [2.5, 97.5]))
+    verdict = "better" if low > 0 else "worse" if high < 0 else "no real difference"
+    return {
+        "n": len(diffs),
+        "mean": round(float(diffs.mean()), 4),
+        "low": round(low, 4),
+        "high": round(high, 4),
+        "verdict": verdict,
+    }
+
+
+def _rr(rank) -> float:
+    return 0.0 if rank is None else 1.0 / rank
+
+
+def compare_measures(a: dict, b: dict) -> list[tuple[str, dict]]:
+    """Paired comparisons for every measure both runs share (questions matched by
+    their wording and where they came from, so only shared questions count)."""
+    out: list[tuple[str, dict]] = []
+    by_a = {r["source"]: r for r in a.get("sources", [])}
+    by_b = {r["source"]: r for r in b.get("sources", [])}
+    for source in sorted(set(by_a) & set(by_b)):
+        ia = {(x[0], x[1]): x[2] for x in by_a[source].get("items", [])}
+        ib = {(x[0], x[1]): x[2] for x in by_b[source].get("items", [])}
+        keys = sorted(set(ia) & set(ib))
+        if keys:
+            out.append(
+                (
+                    SOURCE_NAMES.get(source, source),
+                    paired_change(
+                        [_rr(ia[k]) for k in keys], [_rr(ib[k]) for k in keys]
+                    ),
+                )
+            )
+    ga, gb = a.get("groups") or {}, b.get("groups") or {}
+    if ga and gb:
+        pa = {r["query"]: r["ap"] for r in ga.get("groups", [])}
+        pb = {r["query"]: r["ap"] for r in gb.get("groups", [])}
+        keys = sorted(set(pa) & set(pb))
+        if keys:
+            out.append(
+                (
+                    "group questions",
+                    paired_change([pa[k] for k in keys], [pb[k] for k in keys]),
+                )
+            )
+    ja, jb = a.get("judgments") or {}, b.get("judgments") or {}
+    if ja.get("items") and jb.get("items"):
+        pa, pb = dict(ja["items"]), dict(jb["items"])
+        keys = sorted(set(pa) & set(pb))
+        if keys:
+            out.append(
+                (
+                    "your 👍/👎",
+                    paired_change([pa[k] for k in keys], [pb[k] for k in keys]),
+                )
+            )
+    ea = (a.get("images") or {}).get("edits", {})
+    eb = (b.get("images") or {}).get("edits", {})
+    for how in IMAGE_EDITS:
+        if how in ea and how in eb and ea[how].get("items") and eb[how].get("items"):
+            pa = {x[0]: x[1] for x in ea[how]["items"]}
+            pb = {x[0]: x[1] for x in eb[how]["items"]}
+            keys = sorted(set(pa) & set(pb))
+            if keys:
+                out.append(
+                    (
+                        f"{how.replace('_', ' ')} keyframes",
+                        paired_change(
+                            [_rr(pa[k]) for k in keys], [_rr(pb[k]) for k in keys]
+                        ),
+                    )
+                )
+    return out
+
+
+def untested_measures(a: dict, b: dict) -> list[str]:
+    """Measures both runs have but can't be paired (a run saved before per-question
+    results were kept): they aren't part of the verdict, and the report says so."""
+    names = []
+    by_a = {r["source"]: r for r in a.get("sources", [])}
+    by_b = {r["source"]: r for r in b.get("sources", [])}
+    for source in sorted(set(by_a) & set(by_b)):
+        if not (by_a[source].get("items") and by_b[source].get("items")):
+            names.append(SOURCE_NAMES.get(source, source))
+    if (a.get("groups") and b.get("groups")) and not (
+        a["groups"].get("groups") and b["groups"].get("groups")
+    ):
+        names.append("group questions")
+    ja, jb = a.get("judgments") or {}, b.get("judgments") or {}
+    if ja and jb and not (ja.get("items") and jb.get("items")):
+        names.append("your 👍/👎")
+    ea = (a.get("images") or {}).get("edits", {})
+    eb = (b.get("images") or {}).get("edits", {})
+    for how in IMAGE_EDITS:
+        if (
+            how in ea
+            and how in eb
+            and not (ea[how].get("items") and eb[how].get("items"))
+        ):
+            names.append(f"{how.replace('_', ' ')} keyframes")
+    return names
+
+
+def compare_verdict(a: dict, b: dict) -> list[str]:
+    """The comparison in words: each measure better / worse / no real difference,
+    then one overall line."""
+    measures = compare_measures(a, b)
+    untested = untested_measures(a, b)
+    if not measures:
+        return [
+            (
+                "No noise test: these runs were saved before per-question results "
+                "were kept (or share no questions). Compare the numbers below with care."
+            )
+        ]
+    lines = []
+    better = [name for name, m in measures if m["verdict"] == "better"]
+    worse = [name for name, m in measures if m["verdict"] == "worse"]
+    for name, m in measures:
+        if m["verdict"] in ("better", "worse"):
+            lines.append(
+                f"  {name}: B is {m['verdict']} (average change {m['mean']:+.3f}, "
+                f"range {m['low']:+.3f} to {m['high']:+.3f}, {m['n']} questions)"
+            )
+        else:
+            lines.append(f"  {name}: {m['verdict']} ({m['n']} questions)")
+    seconds = (a.get("seconds"), b.get("seconds"))
+    if worse and better:
+        overall = (
+            f"Overall: MIXED. B is better on {', '.join(better)} but worse on "
+            f"{', '.join(worse)}. Decide by which matters more for your footage."
+        )
+    elif worse:
+        overall = f"Overall: B is WORSE ({', '.join(worse)}). Keep A."
+    elif better:
+        overall = (
+            f"Overall: B is BETTER ({', '.join(better)}) and worse on nothing: worth "
+            "adopting."
+        )
+    else:
+        overall = "Overall: NO REAL DIFFERENCE. Keep whichever is faster or simpler" + (
+            f" (A took {seconds[0]} s, B {seconds[1]} s)."
+            if all(isinstance(x, (int, float)) for x in seconds)
+            else "."
+        )
+    if untested:
+        overall += (
+            f" Based on {len(measures)} of {len(measures) + len(untested)} measures: "
+            "the others couldn't be tested."
+        )
+        lines.append(
+            "  not tested (a run saved before per-question results were kept): "
+            + ", ".join(untested)
+        )
+    return [overall, *lines]
 
 
 def delete_run(name: str, folder: Path | None = None) -> None:
@@ -771,7 +1143,8 @@ def run(
     variant = embed.variant_name(settings.model, settings.crop)
     started = time.perf_counter()
     loader = load_embedder or embed.load_embedder
-    with open_corpus(settings.collections, variant) as corpus:
+    names = sorted(dict.fromkeys(settings.collections))  # order never matters
+    with open_corpus(names, variant) as corpus:
         questions: list[Question] = []
         loads: list[LoadReport] = []
         if settings.descriptions:
@@ -831,7 +1204,7 @@ def run(
             "created": datetime.now().isoformat(timespec="seconds"),
             "seconds": 0.0,
             "settings": {
-                "collections": list(dict.fromkeys(settings.collections)),
+                "collections": names,
                 "model": settings.model,
                 "crop": settings.crop,
                 "variant": variant,
@@ -892,6 +1265,12 @@ def load_run(path: Path) -> dict:
 def summary_lines(record: dict, misses: int = 0) -> Iterable[str]:
     """A plain-text report of one run (the CLI prints it; the app shows a table)."""
     s = record["settings"]
+    said = verdict_lines(record)
+    if said:
+        yield "What this run says"
+        for line in said:
+            yield f"  - {line}"
+        yield ""
     yield (
         f"{s['variant']}  |  {', '.join(s['collections'])}  |  {record['clips']} clips"
         f"  |  templates {'on' if s['templates'] else 'off'}  |  {record['seconds']} s"

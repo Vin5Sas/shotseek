@@ -28,6 +28,15 @@ Spec format:
             transition_duration, B fades in over the second half (no overlap)
 The first segment's transition is ignored. Clip paths are relative to the
 media folder.
+
+`effect` (optional) changes a segment's look without adding any cut, so the answer
+key stays the same: a good detector must NOT find cuts inside it.
+  flash     three short bursts of white light, like camera flashes
+  strobe    two bright frames in every eight
+  flicker   uneven brightness every frame, like old film
+  pulse     sharp periodic light pulses, like a beacon or lighthouse
+  speedup   played `speed` times faster (e.g. speed = 4), with a little motion
+            blur, like a timelapse; the source must be duration x speed long
 """
 
 import json
@@ -43,6 +52,14 @@ from shotseek.probe import ProbeError, probe
 log = get_logger(__name__)
 
 TRANSITIONS = ("cut", "dissolve", "fade")
+EFFECTS = ("none", "flash", "strobe", "flicker", "pulse", "speedup")
+EFFECT_FILTERS = {  # applied after trimming, so t and n count from the segment start
+    "flash": "eq=brightness=0.6:enable='between(t,0.8,0.88)+between(t,1.6,1.64)"
+    "+between(t,2.2,2.28)'",
+    "strobe": "eq=brightness=0.55:enable='lt(mod(n,8),2)'",
+    "flicker": "eq=brightness='0.10*sin(2*PI*t*9)+0.12*(random(1)-0.5)':eval=frame",
+    "pulse": "eq=brightness='0.5*pow(abs(sin(PI*t*0.9)),14)':eval=frame",
+}
 
 
 class SpecError(ValueError):
@@ -56,6 +73,12 @@ class Segment:
     duration: float
     transition: str = "cut"
     transition_duration: float = 0.0
+    effect: str = "none"
+    speed: float = 1.0  # speedup only: how many times faster
+
+    @property
+    def source_duration(self) -> float:
+        return self.duration * self.speed
 
 
 @dataclass(frozen=True)
@@ -90,8 +113,8 @@ def parse_spec(data: dict) -> Spec:
     for i, seq in enumerate(data.get("sequence", []), start=1):
         name = seq.get("name") or f"sequence_{i}"
         raw = seq.get("segments", [])
-        if len(raw) < 2:
-            raise SpecError(f"{name}: needs at least two segments")
+        if len(raw) < 2 and not any(s.get("effect") for s in raw):
+            raise SpecError(f"{name}: needs at least two segments (or an effect)")
         segments = []
         for j, s in enumerate(raw, start=1):
             try:
@@ -103,6 +126,8 @@ def parse_spec(data: dict) -> Spec:
                     transition_duration=float(s.get("transition_duration", 0.0))
                     if j > 1
                     else 0.0,
+                    effect=str(s.get("effect", "none")),
+                    speed=float(s.get("speed", 1.0)),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise SpecError(
@@ -112,6 +137,14 @@ def parse_spec(data: dict) -> Spec:
                 raise SpecError(
                     f"{name} segment {j}: transition must be one of {', '.join(TRANSITIONS)}"
                 )
+            if seg.effect not in EFFECTS:
+                raise SpecError(
+                    f"{name} segment {j}: effect must be one of {', '.join(EFFECTS)}"
+                )
+            if not 1.0 <= seg.speed <= 32.0:
+                raise SpecError(f"{name} segment {j}: speed must be 1 to 32")
+            if seg.speed != 1.0 and seg.effect != "speedup":
+                raise SpecError(f'{name} segment {j}: speed needs effect = "speedup"')
             if seg.duration <= 0 or seg.start < 0:
                 raise SpecError(
                     f"{name} segment {j}: start must be >= 0 and duration > 0"
@@ -205,6 +238,7 @@ def answer_key(seq: Sequence, fps: int) -> dict:
                 "clip": seg.clip,
                 "clip_start_s": seg.start,
                 "duration_s": seg.duration,
+                "effect": seg.effect,
                 "start_frame": round(start * fps),
                 "end_frame": round(end * fps),
             }
@@ -231,16 +265,20 @@ def ffmpeg_command(seq: Sequence, spec: Spec, media: Path, out: Path) -> list[st
             "-ss",
             f"{seg.start}",
             "-t",
-            f"{seg.duration}",
+            f"{seg.source_duration}",
             "-i",
             str((media / seg.clip).resolve()),
         ]
     parts = []
-    for i in range(len(seq.segments)):
+    for i, seg in enumerate(seq.segments):
+        faster = f"setpts=PTS/{seg.speed}," if seg.effect == "speedup" else ""
+        blur = ",tmix=frames=3" if seg.effect == "speedup" else ""
+        look = f",{EFFECT_FILTERS[seg.effect]}" if seg.effect in EFFECT_FILTERS else ""
         parts.append(
             f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p,"
-            f"trim=duration={seq.segments[i].duration},setpts=PTS-STARTPTS,settb=1/{fps}[s{i}]"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,{faster}fps={fps},"
+            f"format=yuv420p{blur},"
+            f"trim=duration={seg.duration},setpts=PTS-STARTPTS{look},settb=1/{fps}[s{i}]"
         )
     current, length = "[s0]", seq.segments[0].duration
     for i, seg in enumerate(seq.segments[1:], start=1):
@@ -293,10 +331,10 @@ def check_clips(seq: Sequence, media: Path) -> None:
             info = probe(path)
         except ProbeError as exc:
             raise SpecError(f"{seq.name} segment {j}: {exc}") from exc
-        if seg.start + seg.duration > info.duration_s + 1e-3:
+        if seg.start + seg.source_duration > info.duration_s + 1e-3:
             raise SpecError(
                 f"{seq.name} segment {j}: {seg.clip} is {info.duration_s:.2f} s long; "
-                f"start {seg.start} + duration {seg.duration} goes past the end"
+                f"start {seg.start} + {seg.source_duration:g} s goes past the end"
             )
 
 
